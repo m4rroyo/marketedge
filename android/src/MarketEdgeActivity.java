@@ -746,12 +746,13 @@ public final class MarketEdgeActivity extends Activity {
                 : research != null ? Double.valueOf(research.probabilityYes) : null;
 
         LinearLayout boxes = ui.row();
-        boxes.addView(numberBox("Market says", pct(marketChance), false), ui.weight());
+        boxes.addView(numberBox("Kalshi traders say", pct(marketChance), false), ui.weight());
         View gap = new View(this);
         boxes.addView(gap, new LinearLayout.LayoutParams(ui.dp(10), 1));
-        boxes.addView(numberBox(estimate != null ? "Our weather model" : research != null ? "AI estimate" : "Our model",
+        boxes.addView(numberBox(estimate != null ? "Our forecast says" : research != null ? "The AI says" : "Our model says",
                 model == null ? "—" : pct(model), true), ui.weight());
-        holder.addView(boxes, ui.fillWithGap(14));
+        holder.addView(boxes, ui.fillWithGap(4));
+        holder.addView(ui.text("Chance that YES happens", 12.5f, Ui.MUTED), ui.fillWithGap(14));
 
         holder.addView(verdictCard(market, estimate, research), ui.fillWithGap(14));
 
@@ -832,18 +833,22 @@ public final class MarketEdgeActivity extends Activity {
             boolean yes = estimate.bestSideIsYes();
             if (!estimate.clearsStress(yes) && estimate.clearsStress(!yes)) yes = !yes;
             double ev = estimate.expectedValue(yes);
-            if (estimate.clearsStress(yes)) {
+            BigDecimal sideAsk = KalshiClient.price(market, yes ? "yes_ask" : "no_ask");
+            boolean suspicious = sideAsk != null && Math.abs(estimate.probability(yes) - sideAsk.doubleValue()) > 0.30;
+            if (suspicious && ev > 0) {
+                title = "Check first";
+                detail = estimate.explain() + " That's far from the market's " + pct(sideAsk.doubleValue())
+                        + ". A gap this big usually means traders know something the model doesn't. Ask the AI before betting.";
+            } else if (estimate.clearsStress(yes)) {
                 title = "Lean " + (yes ? "YES" : "NO");
                 side = "+" + cents(ev) + " / contract";
-                int hits = yes ? estimate.yes : estimate.members - estimate.yes;
-                detail = hits + " of " + estimate.members + " forecast runs back " + (yes ? "YES" : "NO")
-                        + ". The edge still holds if the day runs 1°F warmer or colder than forecast.";
+                detail = estimate.explain() + " The edge still holds if the day runs 1°F warmer or colder than that.";
             } else if (ev > 0) {
                 title = "Close call";
-                detail = (yes ? "YES" : "NO") + " looks slightly cheap, but a 1°F forecast miss wipes out the edge. Pass unless you're feeling lucky.";
+                detail = estimate.explain() + " " + (yes ? "YES" : "NO") + " looks slightly cheap, but a 1°F forecast miss wipes out the edge.";
             } else {
                 title = "Pass";
-                detail = "Our weather model agrees with the price, so there's no edge after fees.";
+                detail = estimate.explain() + " That's in line with the price, so there's no edge after fees.";
             }
         } else if (research != null) {
             Scanner.Opportunity pick = Scanner.fromResearch(market, research);
@@ -1224,11 +1229,13 @@ public final class MarketEdgeActivity extends Activity {
         card.addView(title, ui.fillWithGap(10));
         if (!Double.isNaN(o.modelChance)) {
             LinearLayout boxes = ui.row();
-            boxes.addView(numberBox("Market", pct(o.marketChance), false), ui.weight());
+            String side = o.yes ? "YES" : "NO";
+            boxes.addView(numberBox("Kalshi traders say", pct(o.marketChance), false), ui.weight());
             View gap = new View(this);
             boxes.addView(gap, new LinearLayout.LayoutParams(ui.dp(8), 1));
-            boxes.addView(numberBox(o.kind == Scanner.Kind.AI ? "AI says" : "Model", pct(o.modelChance), true), ui.weight());
-            card.addView(boxes, ui.fillWithGap(10));
+            boxes.addView(numberBox(o.kind == Scanner.Kind.AI ? "The AI says" : "Our forecast says", pct(o.modelChance), true), ui.weight());
+            card.addView(boxes, ui.fillWithGap(4));
+            card.addView(ui.text("Chance that " + side + " wins", 12.5f, Ui.MUTED), ui.fillWithGap(10));
         }
         TextView why = ui.text(o.why, 14.5f, 0xFF3A404C);
         if (compactCard) {

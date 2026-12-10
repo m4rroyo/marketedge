@@ -22,6 +22,7 @@ public final class LogicTest {
         feesMatchKalshiFormula();
         parsesClaudeJson();
         aiPickNeedsEdge();
+        weatherIsCalibrated();
         if (failures > 0) {
             System.out.println(failures + " check(s) failed");
             System.exit(1);
@@ -125,6 +126,37 @@ public final class LogicTest {
         JSONObject parsed = ClaudeResearch.lastJsonObject(reply);
         check(parsed != null && parsed.optInt("probability_yes") == 72, "Pulls the final JSON out of Claude's reply");
         check(ClaudeResearch.lastJsonObject("no json here") == null, "Returns null when there is no JSON");
+    }
+
+    private static void weatherIsCalibrated() throws Exception {
+        check(Math.abs(WeatherResearch.normal(0) - 0.5) < 1e-6 && Math.abs(WeatherResearch.normal(1.96) - 0.975) < 1e-3,
+                "Normal curve math is right");
+        java.time.LocalDate today = java.time.LocalDate.now(java.time.ZoneId.of("America/Denver"));
+        java.time.LocalDate day = today.plusDays(1);
+        String ruleDate = day.format(java.time.format.DateTimeFormatter.ofPattern("MMM d, uuuu", java.util.Locale.US));
+        String tickerDate = day.format(java.time.format.DateTimeFormatter.ofPattern("uuMMMdd", java.util.Locale.US))
+                .toUpperCase(java.util.Locale.US);
+        JSONObject market = market("KXHIGHDEN-" + tickerDate + "-B55.5", "0.03", "0.98", "86400")
+                .put("strike_type", "between").put("floor_strike", 55).put("cap_strike", 56)
+                .put("rules_primary", "If the maximum temperature recorded at Denver (CLIDEN) for " + ruleDate
+                        + ", is between 55-56° fahrenheit according to The Weather Company, then the market resolves to Yes.");
+        // 31 ensemble runs all huddled around 55.5°F: the old model called this ~100%.
+        JSONObject daily = new JSONObject().put("time", new JSONArray().put(today.toString()).put(day.toString()));
+        JSONObject units = new JSONObject();
+        for (int i = 0; i < 31; i++) {
+            String key = i == 0 ? "temperature_2m_max" : String.format("temperature_2m_max_member%02d", i);
+            daily.put(key, new JSONArray().put(50).put(55.2 + (i % 3) * 0.3));
+            units.put(key, "°F");
+        }
+        JSONObject ensemble = new JSONObject().put("timezone", "America/Denver").put("daily", daily).put("daily_units", units);
+        WeatherResearch.Estimate alone = WeatherResearch.estimate(market, ensemble, new java.util.HashMap<>(), today);
+        check(alone != null && alone.probYes < 0.40, "Tight ensemble alone can't claim near-certainty for a 2°F bucket ("
+                + (alone == null ? "null" : alone.probYes) + ")");
+        java.util.Map<java.time.LocalDate, Double> nws = new java.util.HashMap<>();
+        nws.put(day, 61.0);
+        WeatherResearch.Estimate anchored = WeatherResearch.estimate(market, ensemble, nws, today);
+        check(anchored != null && anchored.probYes < alone.probYes && anchored.mean > 58,
+                "NWS forecast of 61°F pulls the center up and the bucket chance down (" + (anchored == null ? "null" : anchored.probYes) + ")");
     }
 
     private static void aiPickNeedsEdge() throws Exception {

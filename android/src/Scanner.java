@@ -294,13 +294,15 @@ final class Scanner {
         o.modelChance = estimate.probability(yes);
         o.profitPerContract = ev;
         boolean solid = estimate.clearsStress(yes);
-        o.badge = "Lean " + (yes ? "YES" : "NO") + " +" + cents(ev);
-        o.confidence = solid ? "Holds if the forecast is 1°F off" : "Shaky: a 1°F miss erases it";
-        int hits = yes ? estimate.yes : estimate.members - estimate.yes;
-        o.why = hits + " of " + estimate.members + " forecast runs back " + (yes ? "YES" : "NO") + ". Our model gives "
-                + percent(estimate.probability(yes)) + " vs the market's " + percent(o.marketChance)
-                + ". Expected profit about " + cents(ev) + " per contract after fees.";
-        o.score = (solid ? 600 : 300) + ev * 100;
+        boolean suspicious = !Double.isNaN(o.marketChance) && Math.abs(o.modelChance - o.marketChance) > 0.30;
+        o.badge = suspicious ? "Check first" : "Lean " + (yes ? "YES" : "NO") + " +" + cents(ev);
+        o.confidence = suspicious ? "Model and market disagree a lot. The market is usually right."
+                : solid ? "Holds if the forecast is 1°F off" : "Shaky: a 1°F miss erases it";
+        o.why = estimate.explain() + " That gives " + (yes ? "YES" : "NO") + " a " + percent(estimate.probability(yes))
+                + " chance vs the market's " + percent(o.marketChance) + "."
+                + (suspicious ? " A gap this big usually means the market knows something the model doesn't (station quirks, a front's timing). Ask the AI before betting."
+                : " Expected profit about " + cents(ev) + " per $1 contract after fees.");
+        o.score = suspicious ? 50 + ev : (solid ? 600 : 300) + ev * 100;
         return o;
     }
 
