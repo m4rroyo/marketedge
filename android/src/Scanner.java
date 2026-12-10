@@ -45,6 +45,10 @@ final class Scanner {
         double modelChance = Double.NaN;
         double profitPerContract;
         double score;
+        List<JSONObject> legs;
+        Instant close;
+        double days;
+        int sets;
     }
 
     static final class Settings {
@@ -113,6 +117,7 @@ final class Scanner {
                 }
             }
         }
+        verifyBundles(client, found, progress);
         result.opportunities.addAll(rank(found));
         result.finishedAt = Instant.now();
         return result;
@@ -166,55 +171,115 @@ final class Scanner {
         if (!event.optBoolean("mutually_exclusive") || markets.length() < 2) return;
         double noCost = 0, yesCost = 0;
         boolean noComplete = true, yesComplete = true;
-        int count = 0;
+        List<JSONObject> legs = new ArrayList<>();
+        Instant last = null;
         for (int i = 0; i < markets.length(); i++) {
             JSONObject market = markets.optJSONObject(i);
             if (market == null || !tradable(market)) return;
-            count++;
+            legs.add(market);
+            Instant close = closes(market);
+            if (close != null && (last == null || close.isAfter(last))) last = close;
             BigDecimal no = KalshiClient.price(market, "no_ask");
             BigDecimal yes = KalshiClient.price(market, "yes_ask");
             if (no == null) noComplete = false; else noCost += KalshiClient.allIn(no).doubleValue();
             if (yes == null) yesComplete = false; else yesCost += KalshiClient.allIn(yes).doubleValue();
         }
-        String context = event.optString("category", "Event") + " · " + until(closes(markets.optJSONObject(0)));
-        if (noComplete && count >= 2) {
-            double payout = count - 1;
-            double profit = payout - noCost;
-            if (profit >= 0.01) {
-                Opportunity o = new Opportunity();
-                o.kind = Kind.FREE_MONEY;
-                o.event = event;
-                o.title = event.optString("title");
-                o.context = context;
-                o.badge = "+" + cents(profit) + " locked";
-                o.profitPerContract = profit;
-                o.confidence = "Locked in by the rules";
-                o.why = "Buy NO on all " + count + " outcomes for about " + money(noCost)
-                        + " after fees. Only one of them can win, so at least " + (count - 1)
-                        + " of your NO contracts pay $1 each: you collect " + money(payout)
-                        + " or more. Profit: " + cents(profit) + " per set, whatever happens. "
-                        + "Check each order book has enough contracts at these prices before you buy.";
-                o.score = 1000 + profit / noCost * 100;
-                out.add(o);
+        int count = legs.size();
+        if (count < 2 || legs.size() > 40) return;
+        if (noComplete && (count - 1) - noCost >= 0.01) out.add(bundle(event, legs, false, noCost, count - 1, last));
+        if (yesComplete && 1 - yesCost >= 0.01) out.add(bundle(event, legs, true, yesCost, 1, last));
+    }
+
+    private static Opportunity bundle(JSONObject event, List<JSONObject> legs, boolean yes, double cost, int payout,
+                                      Instant close) {
+        Opportunity o = new Opportunity();
+        o.kind = Kind.FREE_MONEY;
+        o.event = event;
+        o.legs = legs;
+        o.yes = yes;
+        o.close = close;
+        o.title = event.optString("title");
+        o.context = event.optString("category", "Event");
+        o.profitPerContract = payout - cost;
+        describeBundle(o, cost, payout, 0);
+        return o;
+    }
+
+    /** Fills in the badge, explanation and rank. sets is 0 until the order books are checked. */
+    private static void describeBundle(Opportunity o, double cost, int payout, int sets) {
+        int count = o.legs.size();
+        double profit = payout - cost;
+        double days = o.close == null ? 365 : Math.max(0.5, Duration.between(Instant.now(), o.close).toHours() / 24.0);
+        double perYear = profit / cost / days * 365;
+        String side = o.yes ? "YES" : "NO";
+        String depth = sets > 0 ? " The order books have enough for about " + sets + " sets right now, about "
+                + money(profit * sets) + " total." : " Check that each order book has contracts at these prices first.";
+        String lockup = " Your " + money(cost) + " is tied up until it settles " + until(o.close).replace("closes ", "")
+                + ", so that's about " + String.format(Locale.US, "%.0f%%", perYear * 100) + " a year.";
+        if (!o.yes) {
+            o.badge = "+" + cents(profit) + " locked";
+            o.confidence = sets > 0 ? "Locked in by the rules · " + sets + " sets available" : "Locked in by the rules";
+            o.why = "Buy NO on all " + count + " outcomes for about " + money(cost) + " a set, fees included. "
+                    + "Only one can win, so at least " + payout + " of your NO contracts pay $1 each. You make "
+                    + cents(profit) + " a set no matter what." + depth + lockup;
+            o.score = 1000 + Math.min(perYear, 5) * 100;
+        } else {
+            o.badge = "+" + cents(profit) + " if covered";
+            o.confidence = "Only if one outcome must happen";
+            o.why = "Buy YES on all " + count + " outcomes for about " + money(cost) + " a set, fees included. "
+                    + "If one of them is certain to happen, exactly one pays $1, so you make " + cents(profit)
+                    + ". Read the rules first: if none of them can win (an \"other\" result), you lose the whole "
+                    + money(cost) + "." + depth + lockup;
+            o.score = 800 + Math.min(perYear, 5) * 100;
+        }
+        o.context = o.event.optString("category", "Event") + " · " + until(o.close)
+                + (sets > 0 ? " · " + count + " " + side + " legs" : "");
+        o.profitPerContract = profit;
+        o.days = days;
+        o.sets = sets;
+    }
+
+    /**
+     * Re-prices each bundle against live order books: how many full sets can be bought
+     * while every set still profits, using real fill prices and fees.
+     */
+    static void verifyBundles(KalshiClient client, List<Opportunity> found, Progress progress) {
+        List<Opportunity> bundles = new ArrayList<>();
+        for (Opportunity o : found) if (o.kind == Kind.FREE_MONEY) bundles.add(o);
+        int index = 0;
+        for (Opportunity o : bundles) {
+            progress.update("Checking order books for free-money plays (" + (++index) + " of " + bundles.size() + ")…");
+            try {
+                List<List<KalshiClient.Level>> books = new ArrayList<>();
+                for (JSONObject leg : o.legs) books.add(KalshiClient.offers(client.book(leg.optString("ticker")), o.yes));
+                int payout = o.yes ? 1 : o.legs.size() - 1;
+                int low = 0, high = 2000;
+                while (low < high) {
+                    int mid = (low + high + 1) / 2;
+                    double cost = setCost(books, mid);
+                    if (!Double.isNaN(cost) && payout * mid - cost >= 0.01 * mid) low = mid;
+                    else high = mid - 1;
+                }
+                if (low == 0) {
+                    found.remove(o);
+                    continue;
+                }
+                double cost = setCost(books, low) / low;
+                describeBundle(o, cost, payout, low);
+            } catch (Exception error) {
+                // Couldn't check: keep it, still marked "check first".
             }
         }
-        if (yesComplete && count >= 2 && yesCost <= 0.99) {
-            double profit = 1 - yesCost;
-            Opportunity o = new Opportunity();
-            o.kind = Kind.FREE_MONEY;
-            o.event = event;
-            o.title = event.optString("title");
-            o.context = context;
-            o.badge = "+" + cents(profit) + " if covered";
-            o.profitPerContract = profit;
-            o.confidence = "Only if one outcome must happen";
-            o.why = "Buy YES on all " + count + " outcomes for about " + money(yesCost)
-                    + " after fees. If one of them is guaranteed to happen, exactly one pays $1, so you make "
-                    + cents(profit) + " per set. Read the rules first: if none of the listed outcomes can happen "
-                    + "(an \"other\" result), you lose the whole " + money(yesCost) + ".";
-            o.score = 800 + profit / yesCost * 100;
-            out.add(o);
+    }
+
+    private static double setCost(List<List<KalshiClient.Level>> books, int sets) {
+        double total = 0;
+        for (List<KalshiClient.Level> offers : books) {
+            KalshiClient.Quote quote = KalshiClient.estimate(offers, sets);
+            if (quote == null) return Double.NaN;
+            total += quote.cost.doubleValue();
         }
+        return total;
     }
 
     /** A heavy favorite that settles soon is a short, high-probability trade. */

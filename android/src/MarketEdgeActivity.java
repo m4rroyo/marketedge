@@ -36,6 +36,7 @@ import org.json.JSONObject;
 
 import java.math.BigDecimal;
 import java.text.NumberFormat;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -391,8 +392,27 @@ public final class MarketEdgeActivity extends Activity {
         return matches;
     }
 
+    private int closeWindow() {
+        return preferences.getInt("explore.window", 30);
+    }
+
+    /** The soonest close among an event's open markets. */
+    private Instant earliestClose(JSONObject event) {
+        Instant best = null;
+        for (JSONObject market : activeMarkets(event)) {
+            Instant close = Scanner.closes(market);
+            if (close != null && (best == null || close.isBefore(best))) best = close;
+        }
+        return best;
+    }
+
     private boolean matchesExplore(JSONObject event) {
         if (!"For you".equals(category) && !category.equals(event.optString("category"))) return false;
+        int window = closeWindow();
+        if (window > 0) {
+            Instant close = earliestClose(event);
+            if (close == null || close.isAfter(Instant.now().plus(Duration.ofDays(window)))) return false;
+        }
         if (query.isEmpty()) return true;
         String needle = query.toLowerCase(Locale.ROOT);
         String haystack = (event.optString("title") + " " + event.optString("sub_title") + " "
@@ -424,11 +444,27 @@ public final class MarketEdgeActivity extends Activity {
         for (JSONObject event : matches) volume.put(event, eventVolume(event));
         matches.sort((a, b) -> Double.compare(volume.get(b), volume.get(a)));
         TextView heading = ui.headline(query.isEmpty() ? "Markets" : "Results for \"" + query + "\"", 24);
-        list.addView(heading, ui.fillWithGap(12));
+        list.addView(heading, ui.fillWithGap(10));
+        HorizontalScrollView windowScroll = new HorizontalScrollView(this);
+        windowScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout windows = ui.row();
+        windowScroll.addView(windows);
+        int[] days = {1, 7, 30, 0};
+        String[] names = {"Closes today", "This week", "This month", "Any time"};
+        for (int i = 0; i < days.length; i++) {
+            int value = days[i];
+            windows.addView(ui.chip(names[i], closeWindow() == value, () -> {
+                preferences.edit().putInt("explore.window", value).apply();
+                exploreShown = 15;
+                renderExploreList(list);
+            }));
+        }
+        list.addView(windowScroll, ui.fillWithGap(14));
         if (matches.isEmpty()) {
-            list.addView(ui.text(query.isEmpty() ? "Nothing loaded in this category yet."
-                    : "No loaded markets match. Try another word, load more below, or type a full ticker and press search.",
-                    15, Ui.MUTED), ui.fillWithGap(12));
+            String none = closeWindow() > 0 ? "Nothing loaded here closes that soon. Try \"Any time\" or load more below."
+                    : query.isEmpty() ? "Nothing loaded in this category yet."
+                    : "No loaded markets match. Try another word, load more below, or type a full ticker and press search.";
+            list.addView(ui.text(none, 15, Ui.MUTED), ui.fillWithGap(12));
         }
         for (int i = 0; i < Math.min(exploreShown, matches.size()); i++) {
             list.addView(eventCard(matches.get(i)), ui.fillWithGap(12));
@@ -462,13 +498,14 @@ public final class MarketEdgeActivity extends Activity {
         LinearLayout card = ui.clickableCard(() -> open(() -> showEvent(event)));
         List<JSONObject> markets = activeMarkets(event);
         LinearLayout meta = ui.row();
-        TextView context = ui.text(event.optString("category", "Market") + (markets.isEmpty() ? ""
-                : " · " + Scanner.until(Scanner.closes(markets.get(0)))), 13, Ui.MUTED);
+        TextView context = ui.text(event.optString("category", "Market"), 13, Ui.MUTED);
         context.setSingleLine();
         context.setEllipsize(TextUtils.TruncateAt.END);
         meta.addView(context, ui.weight());
+        View closing = closeBadge(earliestClose(event));
+        if (closing != null) meta.addView(closing);
         String edge = edgeBadgeFor(event);
-        if (edge != null) meta.addView(ui.badge(edge, Ui.ACCENT, Ui.ACCENT_SOFT));
+        if (edge != null) meta.addView(ui.badge(edge, Ui.ACCENT, Ui.ACCENT_SOFT), ui.margins(WRAP, WRAP, 6, 0, 0, 0));
         card.addView(meta, ui.fillWithGap(6));
         card.addView(ui.headline(event.optString("title"), 19), ui.fillWithGap(6));
         if (markets.size() == 1) {
@@ -482,9 +519,11 @@ public final class MarketEdgeActivity extends Activity {
             row.addView(ui.pill(pct(yes), true));
             row.addView(ui.pill(pct(1 - yes), false));
             card.addView(row, ui.margins(MATCH, WRAP, 0, 4, 0, 0));
+            View ours = oursLine(market, yes);
+            if (ours != null) card.addView(ours, ui.margins(MATCH, WRAP, 0, 6, 0, 0));
         } else {
             markets.sort((a, b) -> Double.compare(chance(b), chance(a)));
-            for (int i = 0; i < Math.min(2, markets.size()); i++) {
+            for (int i = 0; i < Math.min(3, markets.size()); i++) {
                 JSONObject market = markets.get(i);
                 double yes = chance(market);
                 LinearLayout row = ui.row();
@@ -495,15 +534,49 @@ public final class MarketEdgeActivity extends Activity {
                 left.addView(label);
                 left.addView(ui.shareBar(yes, Ui.YES));
                 row.addView(left, ui.weight());
+                Double model = modelChance(market);
+                if (model != null) {
+                    boolean far = Math.abs(model - yes) >= 0.05;
+                    row.addView(ui.badge("Ours " + pct(model), far ? Ui.ACCENT : Ui.MUTED, far ? Ui.ACCENT_SOFT : Ui.SOFT),
+                            ui.margins(WRAP, WRAP, 6, 0, 6, 0));
+                }
                 row.addView(ui.pill(pct(yes), true));
                 card.addView(row, ui.margins(MATCH, WRAP, 0, 6, 0, 0));
             }
         }
         double vol = 0;
         for (JSONObject market : markets) vol += KalshiClient.count(market, "volume");
-        String footer = compact(vol) + " traded" + (markets.size() > 2 ? " · " + markets.size() + " outcomes" : "");
+        String footer = compact(vol) + " traded" + (markets.size() > 3 ? " · " + markets.size() + " outcomes" : "");
         card.addView(ui.text(footer, 13, Ui.MUTED), ui.margins(MATCH, WRAP, 0, 10, 0, 0));
         return card;
+    }
+
+    /** "Our forecast: 34% YES" line under a single-market card, when we have one. */
+    private View oursLine(JSONObject market, double yes) {
+        Double model = modelChance(market);
+        if (model == null) return null;
+        String who = weather.containsKey(market.optString("ticker")) ? "Our forecast" : "The AI";
+        double gap = model - yes;
+        String lean = Math.abs(gap) < 0.05 ? "agrees with the market" : gap > 0 ? "leans YES" : "leans NO";
+        boolean far = Math.abs(gap) >= 0.05;
+        LinearLayout row = ui.row();
+        row.addView(ui.badge(who + " " + pct(model), far ? Ui.ACCENT : Ui.MUTED, far ? Ui.ACCENT_SOFT : Ui.SOFT));
+        row.addView(ui.text("  " + lean, 13, Ui.MUTED), ui.weight());
+        return row;
+    }
+
+    /** Red under a day, amber under a week, grey after that. */
+    private View closeBadge(Instant close) {
+        if (close == null) return null;
+        long hours = Duration.between(Instant.now(), close).toHours();
+        if (hours < 0) return null;
+        long days = hours / 24;
+        String text = hours < 1 ? "Closes <1h" : hours < 24 ? "Closes in " + hours + "h"
+                : days < 60 ? "Closes in " + days + "d" : days < 730 ? "Closes in " + (days / 30) + " mo"
+                : "Closes in " + (days / 365) + " yr";
+        int fg = hours < 24 ? Ui.NO : days < 7 ? Ui.GOLD : Ui.MUTED;
+        int bg = hours < 24 ? Ui.NO_SOFT : days < 7 ? Ui.GOLD_SOFT : Ui.SOFT;
+        return ui.badge(text, fg, bg);
     }
 
     private String edgeBadgeFor(JSONObject event) {
@@ -1226,7 +1299,15 @@ public final class MarketEdgeActivity extends Activity {
             title.setMaxLines(2);
             title.setEllipsize(TextUtils.TruncateAt.END);
         }
-        card.addView(title, ui.fillWithGap(10));
+        card.addView(title, ui.fillWithGap(8));
+        Instant edgeClose = o.close != null ? o.close : o.market != null ? Scanner.closes(o.market)
+                : o.event != null ? earliestClose(o.event) : null;
+        View edgeClosing = closeBadge(edgeClose);
+        if (edgeClosing != null) {
+            LinearLayout closeRow = ui.row();
+            closeRow.addView(edgeClosing);
+            card.addView(closeRow, ui.fillWithGap(10));
+        }
         if (!Double.isNaN(o.modelChance)) {
             LinearLayout boxes = ui.row();
             String side = o.yes ? "YES" : "NO";
