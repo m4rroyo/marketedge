@@ -38,41 +38,55 @@ final class KalshiClient {
     }
 
     /**
-     * Events with a market closing between two times that aren't in known yet. The events
-     * list is sorted by Kalshi's own order and runs to thousands of pages, so short-dated
-     * markets can be missed; the markets endpoint can filter by close time directly.
+     * Events with a market closing between two times that aren't in known yet, busiest first.
+     * The events list comes back in Kalshi's own order and runs to thousands of pages, so
+     * short-dated markets can be missed; the markets endpoint filters by close time directly.
+     * Stops at maxEvents, at the deadline, or when stop says so, and returns what it has.
      */
-    List<JSONObject> eventsClosingBetween(Instant from, Instant to, Set<String> known, int maxPages) throws Exception {
-        Set<String> tickers = new LinkedHashSet<>();
+    List<JSONObject> eventsClosingBetween(Instant from, Instant to, Set<String> known, int maxPages, int maxEvents,
+                                          long deadline, java.util.function.BooleanSupplier stop,
+                                          Scanner.Progress progress) throws Exception {
+        java.util.Map<String, Double> volume = new java.util.HashMap<>();
         String cursor = "";
+        int seen = 0;
         for (int page = 0; page < maxPages; page++) {
+            if (stop.getAsBoolean() || System.currentTimeMillis() > deadline) break;
             JSONObject payload = get("/markets?limit=1000&mve_filter=exclude&min_close_ts=" + from.getEpochSecond()
                     + "&max_close_ts=" + to.getEpochSecond() + (cursor.isEmpty() ? "" : "&cursor=" + encode(cursor)));
             JSONArray rows = payload.optJSONArray("markets");
             for (int i = 0; rows != null && i < rows.length(); i++) {
                 JSONObject market = rows.optJSONObject(i);
                 if (market == null || !Scanner.tradable(market)) continue;
+                seen++;
                 String event = market.optString("event_ticker");
-                if (!event.isEmpty() && !known.contains(event)) tickers.add(event);
+                if (event.isEmpty() || known.contains(event)) continue;
+                double v = count(market, "volume_24h") + count(market, "volume") * 0.05;
+                volume.put(event, volume.getOrDefault(event, 0.0) + v);
             }
+            progress.update("Checked " + seen + " markets closing soon · " + volume.size() + " new events");
             String next = payload.optString("cursor", "");
-            if (next.isEmpty() || next.equals(cursor)) break;
+            if (rows == null || rows.length() == 0 || next.isEmpty() || next.equals(cursor)) break;
             cursor = next;
         }
+        List<String> all = new ArrayList<>();
+        for (java.util.Map.Entry<String, Double> entry : volume.entrySet()) if (entry.getValue() > 0) all.add(entry.getKey());
+        all.sort((a, b) -> Double.compare(volume.get(b), volume.get(a)));
+        if (all.size() > maxEvents) all = new ArrayList<>(all.subList(0, maxEvents));
         List<JSONObject> events = new ArrayList<>();
-        List<String> batch = new ArrayList<>();
-        List<String> all = new ArrayList<>(tickers);
-        for (int i = 0; i < all.size(); i++) {
-            batch.add(all.get(i));
-            if (batch.size() == 25 || i == all.size() - 1) {
+        for (int i = 0; i < all.size(); i += 25) {
+            if (stop.getAsBoolean() || System.currentTimeMillis() > deadline) break;
+            List<String> batch = all.subList(i, Math.min(all.size(), i + 25));
+            try {
                 JSONObject payload = get("/events?with_nested_markets=true&limit=200&tickers=" + encode(String.join(",", batch)));
                 JSONArray rows = payload.optJSONArray("events");
                 for (int j = 0; rows != null && j < rows.length(); j++) {
                     JSONObject event = rows.optJSONObject(j);
                     if (event != null && !event.optString("event_ticker").isEmpty()) events.add(event);
                 }
-                batch.clear();
+            } catch (Exception skipped) {
+                // One bad batch shouldn't sink the rest.
             }
+            progress.update("Loading markets closing soon… " + events.size() + " of " + all.size() + " events");
         }
         return events;
     }

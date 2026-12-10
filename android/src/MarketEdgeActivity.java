@@ -89,6 +89,7 @@ public final class MarketEdgeActivity extends Activity {
     private boolean scanning;
     private String scanStatus = "";
     private Runnable scanListener;
+    private volatile Scanner.Settings activeScan;
     private String edgeFilter = "All";
     private final Map<String, WeatherResearch.Estimate> weather = new HashMap<>();
     private final Map<String, ClaudeResearch.Result> aiCache = new HashMap<>();
@@ -409,7 +410,9 @@ public final class MarketEdgeActivity extends Activity {
         java.util.Set<String> known = new java.util.HashSet<>();
         for (JSONObject event : have) known.add(event.optString("event_ticker"));
         Instant now = Instant.now();
-        return client.eventsClosingBetween(now, now.plus(Duration.ofDays(days)), known, 10);
+        int id = generation;
+        return client.eventsClosingBetween(now, now.plus(Duration.ofDays(days)), known, 8, 200,
+                System.currentTimeMillis() + 45_000, () -> generation != id, message -> {});
     }
 
     private int closeWindow() {
@@ -1198,6 +1201,7 @@ public final class MarketEdgeActivity extends Activity {
         Scanner.Settings settings = new Scanner.Settings();
         settings.maxDays = preferences.getInt("scan.days", 14);
         settings.includeWeather = preferences.getBoolean("scan.weather", true);
+        activeScan = settings;
         background.submit(() -> {
             try {
                 Scanner.Result result = Scanner.scan(client, settings, message -> main.post(() -> {
@@ -1223,11 +1227,13 @@ public final class MarketEdgeActivity extends Activity {
                     eventsCursor = "";
                     eventsLoaded = true;
                     scanning = false;
+                    activeScan = null;
                     if (scanListener != null) scanListener.run();
                 });
             } catch (Exception error) {
                 main.post(() -> {
                     scanning = false;
+                    activeScan = null;
                     scanStatus = "The scan failed: " + (error instanceof Http.Failure
                             ? "Kalshi returned HTTP " + ((Http.Failure) error).status : "check your connection") + ".";
                     if (scanListener != null) scanListener.run();
@@ -1298,7 +1304,15 @@ public final class MarketEdgeActivity extends Activity {
             TextView text = ui.text(scanStatus, 15, Ui.INK);
             text.setPadding(ui.dp(10), 0, 0, 0);
             row.addView(text, ui.weight());
-            status.addView(row, ui.fillWithGap(14));
+            status.addView(row, ui.fillWithGap(10));
+            if (activeScan != null) {
+                boolean stopping = activeScan.stop;
+                status.addView(ui.outlineButton(stopping ? "Wrapping up with what's found…" : "Stop and show what's found so far",
+                        Ui.INK, 0xFFDCDFE5, () -> {
+                            if (activeScan != null) activeScan.stop = true;
+                            renderEdges(status, chips, list);
+                        }), ui.fillWithGap(14));
+            }
         } else if (lastScan != null) {
             LinearLayout row = ui.row();
             row.addView(ui.text("Scanned " + compact(lastScan.marketsChecked) + " markets at "

@@ -54,6 +54,8 @@ final class Scanner {
     static final class Settings {
         int maxDays = 14;
         boolean includeWeather = true;
+        /** Set from the UI to wrap up early with whatever has been found. */
+        volatile boolean stop;
     }
 
     static final class Result {
@@ -74,7 +76,9 @@ final class Scanner {
     static Result scan(KalshiClient client, Settings settings, Progress progress) throws Exception {
         Result result = new Result();
         String cursor = "";
+        long started = System.currentTimeMillis();
         for (int page = 0; page < MAX_PAGES; page++) {
+            if (settings.stop || System.currentTimeMillis() - started > 90_000) break;
             progress.update("Reading Kalshi events… " + result.events.size() + " so far");
             JSONObject payload = client.eventsWithMarkets(cursor, PAGE_SIZE);
             JSONArray rows = payload.optJSONArray("events");
@@ -93,7 +97,8 @@ final class Scanner {
             java.util.Set<String> known = new java.util.HashSet<>();
             for (JSONObject event : result.events) known.add(event.optString("event_ticker"));
             Instant start = Instant.now();
-            result.events.addAll(client.eventsClosingBetween(start, start.plusSeconds(settings.maxDays * 86400L), known, 15));
+            result.events.addAll(client.eventsClosingBetween(start, start.plusSeconds(settings.maxDays * 86400L), known,
+                    10, 300, System.currentTimeMillis() + 60_000, () -> settings.stop, progress));
         } catch (Exception ignored) {
             // Keep what the main pass found.
         }
@@ -114,6 +119,7 @@ final class Scanner {
         }
         if (settings.includeWeather) {
             for (WeatherResearch.City city : WeatherResearch.City.values()) {
+                if (settings.stop) break;
                 progress.update("Running the weather model for " + city.label + "…");
                 try {
                     for (WeatherResearch.Estimate estimate : WeatherResearch.scan(client, city)) {
