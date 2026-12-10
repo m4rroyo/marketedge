@@ -4,7 +4,10 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.net.URLEncoder;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.Comparator;
 import java.util.List;
 
@@ -32,6 +35,46 @@ final class KalshiClient {
     JSONObject eventsWithMarkets(String cursor, int limit) throws Exception {
         return get("/events?status=open&with_nested_markets=true&limit=" + limit
                 + (cursor.isEmpty() ? "" : "&cursor=" + encode(cursor)));
+    }
+
+    /**
+     * Events with a market closing between two times that aren't in known yet. The events
+     * list is sorted by Kalshi's own order and runs to thousands of pages, so short-dated
+     * markets can be missed; the markets endpoint can filter by close time directly.
+     */
+    List<JSONObject> eventsClosingBetween(Instant from, Instant to, Set<String> known, int maxPages) throws Exception {
+        Set<String> tickers = new LinkedHashSet<>();
+        String cursor = "";
+        for (int page = 0; page < maxPages; page++) {
+            JSONObject payload = get("/markets?limit=1000&mve_filter=exclude&min_close_ts=" + from.getEpochSecond()
+                    + "&max_close_ts=" + to.getEpochSecond() + (cursor.isEmpty() ? "" : "&cursor=" + encode(cursor)));
+            JSONArray rows = payload.optJSONArray("markets");
+            for (int i = 0; rows != null && i < rows.length(); i++) {
+                JSONObject market = rows.optJSONObject(i);
+                if (market == null || !Scanner.tradable(market)) continue;
+                String event = market.optString("event_ticker");
+                if (!event.isEmpty() && !known.contains(event)) tickers.add(event);
+            }
+            String next = payload.optString("cursor", "");
+            if (next.isEmpty() || next.equals(cursor)) break;
+            cursor = next;
+        }
+        List<JSONObject> events = new ArrayList<>();
+        List<String> batch = new ArrayList<>();
+        List<String> all = new ArrayList<>(tickers);
+        for (int i = 0; i < all.size(); i++) {
+            batch.add(all.get(i));
+            if (batch.size() == 25 || i == all.size() - 1) {
+                JSONObject payload = get("/events?with_nested_markets=true&limit=200&tickers=" + encode(String.join(",", batch)));
+                JSONArray rows = payload.optJSONArray("events");
+                for (int j = 0; rows != null && j < rows.length(); j++) {
+                    JSONObject event = rows.optJSONObject(j);
+                    if (event != null && !event.optString("event_ticker").isEmpty()) events.add(event);
+                }
+                batch.clear();
+            }
+        }
+        return events;
     }
 
     JSONObject event(String ticker) throws Exception {

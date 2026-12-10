@@ -248,6 +248,7 @@ public final class MarketEdgeActivity extends Activity {
             events.clear();
             eventsCursor = "";
             eventsLoaded = false;
+            closingLoadedDays = 0;
             show(this::showExplore);
         }));
         top.addView(brand, ui.fillWithGap(12));
@@ -314,10 +315,16 @@ public final class MarketEdgeActivity extends Activity {
             render.run();
         } else {
             list.addView(loadingRow("Loading open markets…"));
-            request(() -> loadEventPages(eventsCursor, 3), page -> {
+            int window = closeWindow();
+            request(() -> {
+                EventPage page = loadEventPages(eventsCursor, 2);
+                if (window > 0) page.events.addAll(closingEvents(page.events, window));
+                return page;
+            }, page -> {
                 events.addAll(page.events);
                 eventsCursor = page.cursor;
                 eventsLoaded = true;
+                closingLoadedDays = Math.max(closingLoadedDays, window);
                 render.run();
             }, error -> {
                 list.removeAllViews();
@@ -344,7 +351,7 @@ public final class MarketEdgeActivity extends Activity {
         EventPage result = new EventPage();
         result.cursor = from;
         for (int i = 0; i < pages; i++) {
-            JSONObject payload = client.eventsWithMarkets(result.cursor, 100);
+            JSONObject payload = client.eventsWithMarkets(result.cursor, 200);
             JSONArray rows = payload.optJSONArray("events");
             for (int j = 0; rows != null && j < rows.length(); j++) {
                 JSONObject event = rows.optJSONObject(j);
@@ -393,6 +400,16 @@ public final class MarketEdgeActivity extends Activity {
         int matches = 0;
         for (JSONObject event : events) if (matchesExplore(event)) matches++;
         return matches;
+    }
+
+    private int closingLoadedDays = 0;
+
+    /** Every event with a market closing within the window that isn't loaded yet. */
+    private List<JSONObject> closingEvents(List<JSONObject> have, int days) throws Exception {
+        java.util.Set<String> known = new java.util.HashSet<>();
+        for (JSONObject event : have) known.add(event.optString("event_ticker"));
+        Instant now = Instant.now();
+        return client.eventsClosingBetween(now, now.plus(Duration.ofDays(days)), known, 10);
     }
 
     private int closeWindow() {
@@ -460,6 +477,18 @@ public final class MarketEdgeActivity extends Activity {
                 preferences.edit().putInt("explore.window", value).apply();
                 exploreShown = 15;
                 renderExploreList(list);
+                if (value > closingLoadedDays) {
+                    list.addView(loadingRow("Finding every market that closes that soon…"), 2);
+                    List<JSONObject> have = new ArrayList<>(events);
+                    request(() -> closingEvents(have, value), found -> {
+                        events.addAll(found);
+                        closingLoadedDays = Math.max(closingLoadedDays, value);
+                        refreshExploreList();
+                    }, error -> {
+                        toast("Couldn't load everything closing soon. Check your connection.");
+                        renderExploreList(list);
+                    });
+                }
             }));
         }
         list.addView(windowScroll, ui.fillWithGap(14));
@@ -483,7 +512,7 @@ public final class MarketEdgeActivity extends Activity {
             more.setOnClickListener(view -> {
                 more.setEnabled(false);
                 more.setText("Loading…");
-                request(() -> loadEventPages(eventsCursor, 3), page -> {
+                request(() -> loadEventPages(eventsCursor, 2), page -> {
                     events.addAll(page.events);
                     eventsCursor = page.cursor;
                     refreshExploreList();
@@ -1190,6 +1219,7 @@ public final class MarketEdgeActivity extends Activity {
                     if (logged > 0) toast(logged + " new picks added to the paper scoreboard");
                     events.clear();
                     events.addAll(result.events);
+                    closingLoadedDays = preferences.getInt("scan.days", 14);
                     eventsCursor = "";
                     eventsLoaded = true;
                     scanning = false;

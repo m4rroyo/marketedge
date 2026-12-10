@@ -68,7 +68,7 @@ final class Scanner {
         void update(String message);
     }
 
-    private static final int PAGE_SIZE = 100;
+    private static final int PAGE_SIZE = 200;
     private static final int MAX_PAGES = 30;
 
     static Result scan(KalshiClient client, Settings settings, Progress progress) throws Exception {
@@ -87,6 +87,15 @@ final class Scanner {
             String next = payload.optString("cursor", "");
             if (next.isEmpty() || next.equals(cursor)) break;
             cursor = next;
+        }
+        try {
+            progress.update("Finding everything that closes in the next " + settings.maxDays + " days…");
+            java.util.Set<String> known = new java.util.HashSet<>();
+            for (JSONObject event : result.events) known.add(event.optString("event_ticker"));
+            Instant start = Instant.now();
+            result.events.addAll(client.eventsClosingBetween(start, start.plusSeconds(settings.maxDays * 86400L), known, 15));
+        } catch (Exception ignored) {
+            // Keep what the main pass found.
         }
         progress.update("Crunching " + result.events.size() + " events…");
         Instant now = Instant.now();
