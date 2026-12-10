@@ -765,9 +765,13 @@ public final class MarketEdgeActivity extends Activity {
         return result;
     }
 
-    private void saveResearch(String ticker, ClaudeResearch.Result result) {
+    private void saveResearch(JSONObject market, ClaudeResearch.Result result) {
+        String ticker = market.optString("ticker");
         aiCache.put(ticker, result);
-        try { preferences.edit().putString("ai." + ticker, result.toJson().toString()).apply(); } catch (Exception ignored) { /* memory only */ }
+        try {
+            preferences.edit().putString("ai." + ticker, result.toJson().toString())
+                    .putString("aimkt." + ticker, market.toString()).apply();
+        } catch (Exception ignored) { /* memory only */ }
     }
 
     private void showMarket(JSONObject market, JSONObject event) {
@@ -958,7 +962,7 @@ public final class MarketEdgeActivity extends Activity {
                 String key = vault.get(Vault.ANTHROPIC);
                 String model = preferences.getString("ai.model", ClaudeResearch.OPUS);
                 request(() -> ClaudeResearch.research(key, model, market), result -> {
-                    saveResearch(market.optString("ticker"), result);
+                    saveResearch(market, result);
                     addAiOpportunity(market, result);
                     toast("Done. That lookup cost about " + cents(result.costDollars) + ".");
                     if (current != null) show(current);
@@ -1241,6 +1245,20 @@ public final class MarketEdgeActivity extends Activity {
         status.removeAllViews();
         chips.removeAllViews();
         list.removeAllViews();
+        int researched = researchedTickers().size();
+        if (researched > 0) {
+            LinearLayout entry = ui.clickableCard(() -> open(this::showAiResults));
+            LinearLayout row = ui.row();
+            row.addView(ui.plainIcon("ic_sparkle", Ui.ACCENT, 22));
+            LinearLayout text = ui.column();
+            text.setPadding(ui.dp(10), 0, 0, 0);
+            text.addView(ui.strong("AI research results (" + researched + ")", 16, Ui.INK));
+            text.addView(ui.text("Everything the AI has looked at, its odds and why", 13.5f, Ui.MUTED));
+            row.addView(text, ui.weight());
+            row.addView(ui.plainIcon("ic_chevron", Ui.MUTED, 20));
+            entry.addView(row, ui.fill());
+            status.addView(entry, ui.fillWithGap(12));
+        }
         if (scanning) {
             LinearLayout row = ui.row();
             ProgressBar spinner = new ProgressBar(this);
@@ -1348,6 +1366,17 @@ public final class MarketEdgeActivity extends Activity {
             card.addView(boxes, ui.fillWithGap(4));
             card.addView(ui.text("Chance that " + side + " wins", 12.5f, Ui.MUTED), ui.fillWithGap(10));
         }
+        ClaudeResearch.Result aiTake = o.kind != Scanner.Kind.AI && o.market != null
+                ? research(o.market.optString("ticker")) : null;
+        if (aiTake != null) {
+            LinearLayout aiRow = ui.row();
+            aiRow.addView(ui.badge("AI " + pct(aiTake.probabilityYes) + " YES", Ui.ACCENT, Ui.ACCENT_SOFT));
+            TextView aiText = ui.text("  " + aiTake.summary, 13.5f, Ui.MUTED);
+            aiText.setMaxLines(2);
+            aiText.setEllipsize(TextUtils.TruncateAt.END);
+            aiRow.addView(aiText, ui.weight());
+            card.addView(aiRow, ui.fillWithGap(10));
+        }
         TextView why = ui.text(o.why, 14.5f, 0xFF3A404C);
         if (compactCard) {
             why.setMaxLines(3);
@@ -1401,7 +1430,7 @@ public final class MarketEdgeActivity extends Activity {
                     ClaudeResearch.Result result = ClaudeResearch.research(key, model, o.market);
                     spent += result.costDollars;
                     main.post(() -> {
-                        saveResearch(o.market.optString("ticker"), result);
+                        saveResearch(o.market, result);
                         addAiOpportunity(o.market, result);
                     });
                 } catch (Exception error) {
@@ -1417,6 +1446,7 @@ public final class MarketEdgeActivity extends Activity {
                 edgeFilter = "All";
                 toast(problem != null ? problem : "AI research done. Total cost about " + cents(total) + ".");
                 if (scanListener != null) scanListener.run();
+                if (problem == null && tab == 1) open(this::showAiResults);
             });
         });
     }
@@ -1453,6 +1483,109 @@ public final class MarketEdgeActivity extends Activity {
         for (JSONObject event : events) if (ticker.equals(event.optString("event_ticker"))) return event;
         if (lastScan != null) for (JSONObject event : lastScan.events) if (ticker.equals(event.optString("event_ticker"))) return event;
         return null;
+    }
+
+    // ---------------------------------------------------------------- AI results
+
+    private List<String> researchedTickers() {
+        List<String> tickers = new ArrayList<>();
+        for (String key : preferences.getAll().keySet()) {
+            if (key.startsWith("ai.") && !key.equals("ai.model")) tickers.add(key.substring(3));
+        }
+        return tickers;
+    }
+
+    private JSONObject knownMarket(String ticker) {
+        String stored = preferences.getString("aimkt." + ticker, null);
+        if (stored != null) {
+            try { return new JSONObject(stored); } catch (Exception ignored) { /* fall through */ }
+        }
+        List<JSONObject> pool = new ArrayList<>(events);
+        if (lastScan != null) pool.addAll(lastScan.events);
+        for (JSONObject event : pool) {
+            JSONArray markets = event.optJSONArray("markets");
+            for (int i = 0; markets != null && i < markets.length(); i++) {
+                JSONObject market = markets.optJSONObject(i);
+                if (market != null && ticker.equals(market.optString("ticker"))) return market;
+            }
+        }
+        return null;
+    }
+
+    private void showAiResults() {
+        LinearLayout content = page(Ui.BG);
+        backBar(content, null);
+        content.addView(ui.headline("AI research", 34), ui.fillWithGap(4));
+        content.addView(ui.text("Every market the AI has researched, newest first. Blue means the AI disagrees with "
+                + "the market by 5+ points. Tap one for the full write-up and sources.", 15, Ui.MUTED), ui.fillWithGap(14));
+        List<String> tickers = researchedTickers();
+        List<ClaudeResearch.Result> results = new ArrayList<>();
+        for (String ticker : tickers) results.add(research(ticker));
+        List<Integer> order = new ArrayList<>();
+        for (int i = 0; i < tickers.size(); i++) if (results.get(i) != null) order.add(i);
+        order.sort((a, b) -> Long.compare(results.get(b).at, results.get(a).at));
+        if (order.isEmpty()) {
+            content.addView(ui.text("Nothing researched yet. Open a market and tap \"Ask AI to research\".", 15, Ui.MUTED));
+            return;
+        }
+        double spent = 0;
+        for (int i : order) spent += results.get(i).costDollars;
+        content.addView(ui.text(order.size() + " researched · about " + money(spent) + " spent in total", 13, Ui.MUTED),
+                ui.fillWithGap(12));
+        for (int i : order) {
+            String ticker = tickers.get(i);
+            ClaudeResearch.Result r = results.get(i);
+            LinearLayout slot = ui.column();
+            content.addView(slot, ui.fillWithGap(12));
+            JSONObject market = knownMarket(ticker);
+            if (market != null) {
+                slot.addView(aiResultCard(market, r));
+            } else {
+                slot.addView(loadingRow("Loading " + ticker + "…"));
+                request(() -> client.market(ticker), loaded -> {
+                    slot.removeAllViews();
+                    slot.addView(aiResultCard(loaded, r));
+                }, error -> {
+                    slot.removeAllViews();
+                    LinearLayout card = ui.card();
+                    card.addView(ui.strong(ticker, 15, Ui.INK));
+                    card.addView(ui.text("AI said " + pct(r.probabilityYes) + " YES. " + r.summary, 14, Ui.MUTED));
+                    slot.addView(card);
+                });
+            }
+        }
+    }
+
+    private View aiResultCard(JSONObject market, ClaudeResearch.Result r) {
+        LinearLayout card = ui.clickableCard(() -> open(() -> showMarket(market, eventOf(market))));
+        LinearLayout meta = ui.row();
+        meta.addView(ui.text("Researched " + ago(r.at) + " · " + r.confidence + " confidence", 13, Ui.MUTED), ui.weight());
+        View closing = closeBadge(Scanner.closes(market));
+        if (closing != null) meta.addView(closing);
+        card.addView(meta, ui.fillWithGap(6));
+        String title = market.optString("title");
+        String label = Scanner.label(market);
+        TextView heading = ui.headline(label.equals(title) ? title : title + " · " + label, 18);
+        heading.setMaxLines(3);
+        heading.setEllipsize(TextUtils.TruncateAt.END);
+        card.addView(heading, ui.fillWithGap(10));
+        double marketYes = chance(market);
+        double gap = r.probabilityYes - marketYes;
+        boolean far = Math.abs(gap) >= 0.05;
+        LinearLayout boxes = ui.row();
+        boxes.addView(numberBox("Kalshi traders say", pct(marketYes), false), ui.weight());
+        View spacer = new View(this);
+        boxes.addView(spacer, new LinearLayout.LayoutParams(ui.dp(8), 1));
+        boxes.addView(numberBox("The AI says", pct(r.probabilityYes), far), ui.weight());
+        card.addView(boxes, ui.fillWithGap(4));
+        String verdict = !far ? "Chance that YES happens · AI agrees with the market, no edge"
+                : "Chance that YES happens · AI leans " + (gap > 0 ? "YES" : "NO") + " by " + Math.round(Math.abs(gap) * 100) + " points";
+        card.addView(ui.text(verdict, 12.5f, far ? Ui.ACCENT : Ui.MUTED), ui.fillWithGap(10));
+        TextView summary = ui.text(r.summary, 14.5f, 0xFF3A404C);
+        summary.setMaxLines(5);
+        summary.setEllipsize(TextUtils.TruncateAt.END);
+        card.addView(summary, ui.fill());
+        return card;
     }
 
     // ---------------------------------------------------------------- scoreboard
