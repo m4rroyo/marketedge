@@ -20,6 +20,7 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -1277,8 +1278,8 @@ public final class MarketEdgeActivity extends Activity {
             row.addView(again);
             status.addView(row, ui.fillWithGap(12));
             if (vault.has(Vault.ANTHROPIC)) {
-                status.addView(ui.outlineButton("Have the AI research the top 5 (≈$1)", Ui.ACCENT, Ui.ACCENT_SOFT,
-                        this::confirmAiBatch), ui.fillWithGap(14));
+                status.addView(ui.outlineButton("Have the AI research…", Ui.ACCENT, Ui.ACCENT_SOFT,
+                        () -> open(this::showAiPicker)), ui.fillWithGap(14));
             }
         } else if (!scanStatus.isEmpty() && scanStatus.startsWith("The scan failed")) {
             status.addView(errorCard("Scan didn't finish", scanStatus, this::startScan), ui.fillWithGap(14));
@@ -1388,28 +1389,170 @@ public final class MarketEdgeActivity extends Activity {
         return card;
     }
 
-    private void confirmAiBatch() {
-        List<Scanner.Opportunity> picks = new ArrayList<>();
+    private String aiSet = "Top picks";
+    private int aiCount = 5;
+    private boolean aiSkipRecent = true;
+    private final java.util.Set<String> aiChosen = new java.util.LinkedHashSet<>();
+
+    /** Single-market picks the AI could research, best first, filtered by the chosen set. */
+    private List<Scanner.Opportunity> aiCandidates() {
+        List<Scanner.Opportunity> list = new ArrayList<>();
+        if (lastScan == null) return list;
+        java.util.Set<String> seen = new java.util.HashSet<>();
         long cutoff = System.currentTimeMillis() - 6 * 3600_000L;
-        int near = 0, movers = 0;
+        Instant now = Instant.now();
         for (Scanner.Opportunity o : lastScan.opportunities) {
-            if (o.market == null) continue;
-            ClaudeResearch.Result existing = research(o.market.optString("ticker"));
-            if (existing != null && existing.at > cutoff) continue;
-            if (o.kind == Scanner.Kind.NEAR_SURE && near < 3) { picks.add(o); near++; }
-            else if (o.kind == Scanner.Kind.MOVER && movers < 2) { picks.add(o); movers++; }
+            if (o.market == null || o.kind == Scanner.Kind.AI || o.kind == Scanner.Kind.FREE_MONEY) continue;
+            String ticker = o.market.optString("ticker");
+            if (!seen.add(ticker)) continue;
+            if (aiSkipRecent) {
+                ClaudeResearch.Result existing = research(ticker);
+                if (existing != null && existing.at > cutoff) continue;
+            }
+            Instant close = Scanner.closes(o.market);
+            long hours = close == null ? Long.MAX_VALUE : Duration.between(now, close).toHours();
+            switch (aiSet) {
+                case "Closing today": if (hours > 24) continue; break;
+                case "Closing this week": if (hours > 24 * 7) continue; break;
+                case "Likely wins": if (o.kind != Scanner.Kind.NEAR_SURE) continue; break;
+                case "Movers": if (o.kind != Scanner.Kind.MOVER) continue; break;
+                case "Model edges": if (o.kind != Scanner.Kind.MODEL) continue; break;
+                default: break;
+            }
+            list.add(o);
         }
-        if (picks.isEmpty()) {
-            toast("Nothing new to research. Scan again later.");
+        return list;
+    }
+
+    private void showAiPicker() {
+        LinearLayout content = page(Ui.BG);
+        backBar(content, null);
+        content.addView(ui.headline("AI research", 34), ui.fillWithGap(4));
+        content.addView(ui.text("Pick what the AI should dig into. It searches the news for each one and gives its own odds. "
+                + "Billed to your Anthropic key.", 15, Ui.MUTED), ui.fillWithGap(14));
+        if (lastScan == null) {
+            content.addView(ui.text("Run a scan first so there's something to research.", 15, Ui.MUTED));
             return;
         }
-        new AlertDialog.Builder(this)
-                .setTitle("Research " + picks.size() + " markets?")
-                .setMessage("The AI will search the news for each and give its own odds. Expect roughly 10–30¢ each, "
-                        + "billed to your Anthropic account. It takes a few minutes; you can keep using the app.")
-                .setPositiveButton("Research", (d, w) -> runAiBatch(picks))
-                .setNegativeButton("Cancel", null)
-                .show();
+        LinearLayout controls = ui.column();
+        content.addView(controls, ui.fill());
+        LinearLayout list = ui.column();
+        content.addView(list, ui.fill());
+        TextView go = ui.primaryButton("", Ui.ACCENT, () -> {});
+        content.addView(go, ui.margins(MATCH, WRAP, 0, 14, 0, 0));
+        Runnable[] draw = {null};
+        Runnable preset = () -> {
+            aiChosen.clear();
+            for (Scanner.Opportunity o : aiCandidates()) {
+                if (aiChosen.size() >= aiCount) break;
+                aiChosen.add(o.market.optString("ticker"));
+            }
+        };
+        draw[0] = () -> {
+            controls.removeAllViews();
+            list.removeAllViews();
+            controls.addView(ui.strong("Which markets", 14, Ui.INK), ui.fillWithGap(6));
+            HorizontalScrollView setScroll = new HorizontalScrollView(this);
+            setScroll.setHorizontalScrollBarEnabled(false);
+            LinearLayout sets = ui.row();
+            setScroll.addView(sets);
+            for (String name : new String[]{"Top picks", "Closing today", "Closing this week", "Likely wins", "Movers", "Model edges"}) {
+                sets.addView(ui.chip(name, name.equals(aiSet), () -> {
+                    aiSet = name;
+                    preset.run();
+                    draw[0].run();
+                }));
+            }
+            controls.addView(setScroll, ui.fillWithGap(12));
+            controls.addView(ui.strong("How many", 14, Ui.INK), ui.fillWithGap(6));
+            LinearLayout counts = ui.row();
+            for (int n : new int[]{1, 3, 5, 10}) {
+                counts.addView(ui.chip(String.valueOf(n), n == aiCount, () -> {
+                    aiCount = n;
+                    preset.run();
+                    draw[0].run();
+                }));
+            }
+            controls.addView(counts, ui.fillWithGap(10));
+            CheckBox skip = new CheckBox(this);
+            skip.setText("Skip ones researched in the last 6 hours");
+            skip.setTextColor(Ui.INK);
+            skip.setChecked(aiSkipRecent);
+            skip.setOnCheckedChangeListener((v, on) -> {
+                aiSkipRecent = on;
+                preset.run();
+                draw[0].run();
+            });
+            controls.addView(skip, ui.fillWithGap(10));
+
+            List<Scanner.Opportunity> candidates = aiCandidates();
+            list.addView(ui.text(candidates.isEmpty() ? "Nothing in this set right now. Try another one or scan again."
+                    : "Checked ones get researched. Tick or untick any of them yourself.", 13.5f, Ui.MUTED), ui.fillWithGap(8));
+            LinearLayout card = ui.card();
+            int shown = 0;
+            for (Scanner.Opportunity o : candidates) {
+                if (shown++ >= 40) break;
+                String ticker = o.market.optString("ticker");
+                if (shown > 1) card.addView(ui.divider());
+                LinearLayout row = ui.row();
+                row.setPadding(0, ui.dp(6), 0, ui.dp(6));
+                CheckBox box = new CheckBox(this);
+                box.setChecked(aiChosen.contains(ticker));
+                box.setContentDescription("Research " + o.title);
+                row.addView(box);
+                LinearLayout text = ui.column();
+                TextView name = ui.text(o.title, 15, Ui.INK);
+                name.setMaxLines(2);
+                name.setEllipsize(TextUtils.TruncateAt.END);
+                text.addView(name);
+                text.addView(ui.text(o.kind.label + " · Kalshi " + pct(chance(o.market)) + " YES", 12.5f, Ui.MUTED));
+                row.addView(text, ui.weight());
+                View closing = closeBadge(Scanner.closes(o.market));
+                if (closing != null) row.addView(closing, ui.margins(WRAP, WRAP, 6, 0, 0, 0));
+                box.setOnCheckedChangeListener((v, on) -> {
+                    if (on) aiChosen.add(ticker); else aiChosen.remove(ticker);
+                    updateAiButton(go);
+                });
+                row.setOnClickListener(v -> box.toggle());
+                card.addView(row, ui.fill());
+            }
+            if (!candidates.isEmpty()) list.addView(card, ui.fill());
+            updateAiButton(go);
+        };
+        if (aiChosen.isEmpty()) preset.run();
+        draw[0].run();
+        go.setOnClickListener(v -> {
+            List<Scanner.Opportunity> picks = new ArrayList<>();
+            for (Scanner.Opportunity o : aiCandidates()) if (aiChosen.contains(o.market.optString("ticker"))) picks.add(o);
+            if (picks.isEmpty()) {
+                toast("Tick at least one market.");
+                return;
+            }
+            new AlertDialog.Builder(this)
+                    .setTitle("Research " + picks.size() + " market" + (picks.size() == 1 ? "" : "s") + "?")
+                    .setMessage("Estimated cost " + aiCostRange(picks.size()) + ", billed to your Anthropic account. "
+                            + "It takes about a minute each; you can keep using the app.")
+                    .setPositiveButton("Research", (d, w) -> {
+                        aiChosen.clear();
+                        runAiBatch(picks);
+                        showTab(1);
+                    })
+                    .setNegativeButton("Cancel", null)
+                    .show();
+        });
+    }
+
+    private void updateAiButton(TextView go) {
+        int n = aiChosen.size();
+        go.setText(n == 0 ? "Tick some markets" : "Research " + n + " (" + aiCostRange(n) + ")");
+        go.setAlpha(n == 0 ? 0.5f : 1f);
+    }
+
+    private String aiCostRange(int markets) {
+        boolean opus = ClaudeResearch.OPUS.equals(preferences.getString("ai.model", ClaudeResearch.OPUS));
+        double low = (opus ? 0.10 : 0.05) * markets;
+        double high = (opus ? 0.30 : 0.15) * markets;
+        return "≈" + money(low) + "–" + money(high);
     }
 
     private void runAiBatch(List<Scanner.Opportunity> picks) {
@@ -1756,7 +1899,7 @@ public final class MarketEdgeActivity extends Activity {
         for (JSONObject bet : PaperRunner.bets(this)) if (bet.has("aiYes")) bets.add(bet);
         bets.sort((a, b) -> Long.compare(b.optLong("opened"), a.optLong("opened")));
         if (bets.isEmpty()) {
-            content.addView(ui.text("None yet. When the AI finds an edge (from \"Ask AI\" or \"Research the top 5\"), "
+            content.addView(ui.text("None yet. When the AI finds an edge (from \"Ask AI\" or \"Have the AI research\"), "
                     + "that pick gets a paper bet and shows up here.", 15, Ui.MUTED));
             return;
         }
