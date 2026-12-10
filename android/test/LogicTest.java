@@ -6,6 +6,8 @@ import org.json.JSONObject;
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -15,6 +17,7 @@ public final class LogicTest {
 
     public static void main(String[] args) throws Exception {
         bundleNoLocksProfit();
+        paperBookGrades();
         bundleSkipsFairPrices();
         bundleYesNeedsCoverage();
         nearSureRanksBySettlement();
@@ -169,5 +172,36 @@ public final class LogicTest {
         check(pick != null && pick.yes && pick.profitPerContract > 0.15, "AI at 80% vs 60¢ YES leans YES");
         JSONObject fair = market("Y", "0.79", "0.22", "86400").put("title", "Will Y happen?");
         check(Scanner.fromResearch(fair, research) == null, "No AI pick when price matches the estimate");
+    }
+
+    private static void paperBookGrades() throws Exception {
+        ClaudeResearch.Result research = new ClaudeResearch.Result();
+        research.probabilityYes = 0.80;
+        JSONObject m = market("PAPER-A", "0.60", "0.41", "-60").put("title", "Will A happen?").put("event_ticker", "PAPER");
+        Scanner.Opportunity pick = Scanner.fromResearch(m, research);
+        JSONObject bet = PaperBook.fromOpportunity(pick, 10, 0.80, 1000);
+        check(bet != null && bet.getInt("contracts") == 16 && bet.getString("side").equals("yes")
+                && Math.abs(bet.getDouble("cost") - 9.87) < 0.01, "Paper bet sizes $10 at the all-in price (" + bet + ")");
+        List<JSONObject> bets = new ArrayList<>();
+        bets.add(bet);
+        check(PaperBook.alreadyOpen(bets, PaperBook.fromOpportunity(pick, 10, 0.80, 2000)), "Rescans don't double-log an open bet");
+        check(PaperBook.pendingTickers(bets, Instant.now()).contains("PAPER-A"), "Closed market is queued for grading");
+        Map<String, JSONObject> results = new HashMap<>();
+        results.put("PAPER-A", new JSONObject().put("status", "closed").put("result", ""));
+        check(!PaperBook.settle(bet, results, 3000), "Waits while Kalshi hasn't posted a result");
+        results.put("PAPER-A", new JSONObject().put("status", "finalized").put("result", "yes"));
+        check(PaperBook.settle(bet, results, 3000) && bet.getString("status").equals("won")
+                && Math.abs(bet.getDouble("payout") - 16) < 0.01, "YES result pays $1 a contract");
+        JSONObject loser = PaperBook.fromOpportunity(pick, 10, null, 1000);
+        loser.put("side", "no");
+        PaperBook.settle(loser, results, 3000);
+        bets.add(loser);
+        PaperBook.Stats stats = PaperBook.stats(bets);
+        check(stats.total.settled == 2 && stats.total.wins == 1 && Math.abs(stats.total.pnl() - (16 - 19.74)) < 0.02,
+                "Scoreboard totals profit and win rate (" + stats.total.pnl() + ")");
+        check(stats.byAi.get("With AI odds").settled == 1 && stats.byAi.get("Without AI").settled == 1,
+                "Splits AI vs no-AI picks");
+        check(stats.calibration[7].settled == 2, "80% picks land in the 70–80% calibration row");
+        check(PaperBook.read(PaperBook.write(bets)).size() == 2, "Bets survive a save and reload");
     }
 }

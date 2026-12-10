@@ -55,8 +55,8 @@ import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
 public final class MarketEdgeActivity extends Activity {
-    private static final String[] TABS = {"Explore", "Edges", "Watchlist", "Settings"};
-    private static final String[] TAB_ICONS = {"ic_explore", "ic_bolt", "ic_star", "ic_settings"};
+    private static final String[] TABS = {"Explore", "Edges", "Scoreboard", "Watchlist", "Settings"};
+    private static final String[] TAB_ICONS = {"ic_explore", "ic_bolt", "ic_chart", "ic_star", "ic_settings"};
     private static final int MATCH = Ui.MATCH;
     private static final int WRAP = Ui.WRAP;
 
@@ -98,6 +98,7 @@ public final class MarketEdgeActivity extends Activity {
         preferences = getSharedPreferences("MarketEdgeNative", MODE_PRIVATE);
         vault = new Vault(preferences);
         buildShell();
+        try { PaperRunner.schedule(this); } catch (RuntimeException ignored) { /* background grading off */ }
         showTab(state == null ? 0 : state.getInt("tab", 0));
     }
 
@@ -161,7 +162,8 @@ public final class MarketEdgeActivity extends Activity {
         }
         if (tab == 0) show(this::showExplore);
         else if (tab == 1) show(this::showEdges);
-        else if (tab == 2) show(this::showWatchlist);
+        else if (tab == 2) show(this::showScoreboard);
+        else if (tab == 3) show(this::showWatchlist);
         else show(this::showSettings);
     }
 
@@ -948,7 +950,7 @@ public final class MarketEdgeActivity extends Activity {
                     : "Add an Anthropic key to use AI", Ui.ACCENT, () -> {});
             ask.setOnClickListener(v -> {
                 if (!hasKey) {
-                    showTab(3);
+                    showTab(4);
                     return;
                 }
                 ask.setEnabled(false);
@@ -986,6 +988,11 @@ public final class MarketEdgeActivity extends Activity {
     }
 
     private void addAiOpportunity(JSONObject market, ClaudeResearch.Result result) {
+        Scanner.Opportunity paper = Scanner.fromResearch(market, result);
+        if (paper != null) {
+            paper.event = eventOf(market);
+            PaperRunner.logPicks(this, java.util.Collections.singletonList(paper));
+        }
         if (lastScan == null) return;
         String ticker = market.optString("ticker");
         lastScan.opportunities.removeIf(o -> o.kind == Scanner.Kind.AI && o.market != null
@@ -1075,6 +1082,26 @@ public final class MarketEdgeActivity extends Activity {
         if (book == null) {
             target.addView(ui.text("Order book not loaded, so this uses the best listed price only.", 12.5f, Ui.MUTED), ui.fillWithGap(8));
         }
+        target.addView(ui.outlineButton("Paper buy (fake money)", Ui.ACCENT, Ui.ACCENT_SOFT, () -> {
+            int qty;
+            try { qty = Integer.parseInt(quantity.getText().toString()); } catch (NumberFormatException e) { qty = 0; }
+            KalshiClient.Quote quote = KalshiClient.estimate(offers(market, book, side[0]), qty);
+            if (quote == null) {
+                toast("Pick a size the order book can fill first.");
+                return;
+            }
+            JSONObject event = eventOf(market);
+            JSONObject bet = PaperBook.manual(market, side[0], qty, quote.cost.doubleValue(), modelYes,
+                    PaperRunner.aiYes(preferences, market.optString("ticker")),
+                    event == null ? "" : event.optString("category"), System.currentTimeMillis());
+            if (bet == null) {
+                toast("Couldn't log that one.");
+                return;
+            }
+            PaperRunner.add(this, bet);
+            toast("Paper bet logged: " + qty + " " + (side[0] ? "YES" : "NO") + " for " + money(quote.cost.doubleValue())
+                    + ". Track it on the Scoreboard.");
+        }), ui.fillWithGap(8));
         replan[0].run();
     }
 
@@ -1153,6 +1180,9 @@ public final class MarketEdgeActivity extends Activity {
                     result.opportunities.clear();
                     result.opportunities.addAll(ranked);
                     lastScan = result;
+                    int logged = PaperRunner.logPicks(this, result.opportunities);
+                    preferences.edit().putLong("paper.lastScan", System.currentTimeMillis()).apply();
+                    if (logged > 0) toast(logged + " new picks added to the paper scoreboard");
                     events.clear();
                     events.addAll(result.events);
                     eventsCursor = "";
@@ -1418,6 +1448,212 @@ public final class MarketEdgeActivity extends Activity {
         }
     }
 
+    private JSONObject eventOf(JSONObject market) {
+        String ticker = market.optString("event_ticker");
+        for (JSONObject event : events) if (ticker.equals(event.optString("event_ticker"))) return event;
+        if (lastScan != null) for (JSONObject event : lastScan.events) if (ticker.equals(event.optString("event_ticker"))) return event;
+        return null;
+    }
+
+    // ---------------------------------------------------------------- scoreboard
+
+    private void showScoreboard() {
+        LinearLayout content = page(Ui.BG);
+        int mine = generation;
+        LinearLayout head = ui.row();
+        head.addView(ui.headline("Scoreboard", 34), ui.weight());
+        LinearLayout board = ui.column();
+        boolean[] checking = {false};
+        Runnable[] check = {null};
+        head.addView(ui.roundIcon("ic_refresh", "Check results now", () -> check[0].run()));
+        content.addView(head, ui.fillWithGap(4));
+        content.addView(ui.text("Every pick the scanner makes gets a fake " + money(PaperRunner.stake(this))
+                + " bet. When Kalshi settles it, it's graded here. This is how we find out if the edges are real "
+                + "before any real money goes in.", 15, Ui.MUTED), ui.fillWithGap(14));
+        content.addView(board, ui.fill());
+        Runnable render = () -> renderScoreboard(board, checking[0]);
+        check[0] = () -> {
+            if (checking[0]) return;
+            checking[0] = true;
+            render.run();
+            request(() -> PaperRunner.settle(this, client), settled -> {
+                checking[0] = false;
+                if (settled > 0) toast(settled + " bets graded");
+                render.run();
+            }, error -> {
+                checking[0] = false;
+                render.run();
+            });
+        };
+        render.run();
+        if (System.currentTimeMillis() - preferences.getLong("paper.lastCheck", 0) > 5 * 60_000L) check[0].run();
+        // Redraw every 30s while this screen is up, so background grading shows without a tap.
+        Runnable[] tick = {null};
+        tick[0] = () -> {
+            if (generation != mine) return;
+            if (!checking[0]) render.run();
+            main.postDelayed(tick[0], 30_000);
+        };
+        main.postDelayed(tick[0], 30_000);
+    }
+
+    private void renderScoreboard(LinearLayout board, boolean checking) {
+        board.removeAllViews();
+        List<JSONObject> bets = PaperRunner.bets(this);
+        PaperBook.Stats stats = PaperBook.stats(bets);
+        PaperBook.Group total = stats.total;
+        long lastCheck = preferences.getLong("paper.lastCheck", 0);
+        long lastScanAt = preferences.getLong("paper.lastScan", 0);
+        String status = checking ? "Checking Kalshi for results…"
+                : "Results checked " + (lastCheck == 0 ? "never" : ago(lastCheck))
+                + " · picks logged " + (lastScanAt == 0 ? "never" : ago(lastScanAt));
+        board.addView(ui.text(status, 13, Ui.MUTED), ui.fillWithGap(10));
+
+        LinearLayout hero = ui.card();
+        if (bets.isEmpty()) {
+            hero.addView(ui.headline("No paper bets yet", 22), ui.fillWithGap(6));
+            hero.addView(ui.text("Run a scan on Edges. Every pick gets logged here automatically, and the app keeps "
+                    + "scanning and grading about once an hour in the background, even when it's closed.", 15, Ui.MUTED),
+                    ui.fillWithGap(12));
+            hero.addView(ui.primaryButton("Scan now", Ui.ACCENT, () -> {
+                startScan();
+                showTab(1);
+            }), ui.fill());
+            board.addView(hero, ui.fillWithGap(14));
+            return;
+        }
+        double pnl = total.pnl();
+        hero.addView(ui.text("Paper profit so far", 14, Ui.MUTED));
+        hero.addView(ui.big(total.settled == 0 ? "$0.00" : signed(pnl), 40, total.settled == 0 ? Ui.INK : pnl >= 0 ? Ui.YES : Ui.NO));
+        String line = total.settled == 0 ? "Nothing has settled yet."
+                : "Won " + total.wins + " of " + total.settled + " (" + pct(total.winRate()) + ") · "
+                + signedPct(total.roi()) + " on " + money(total.staked) + " bet";
+        hero.addView(ui.text(line, 15, Ui.INK), ui.fillWithGap(4));
+        hero.addView(ui.text(total.open + " still open · " + money(total.openStake) + " riding", 14, Ui.MUTED));
+        board.addView(hero, ui.fillWithGap(18));
+
+        groupSection(board, "By pick type", "Did each kind of pick make money, and did it beat the price we paid?",
+                stats.byKind.values());
+        groupSection(board, "AI vs no AI", "Picks where the AI gave odds, against picks without it.",
+                stats.byAi.values());
+
+        board.addView(ui.headline("Are our odds honest?", 21), ui.fillWithGap(4));
+        board.addView(ui.text("If we say 70%, those bets should win about 70% of the time. Needs 10+ settled per row to mean much.",
+                14, Ui.MUTED), ui.fillWithGap(10));
+        LinearLayout calibration = ui.card();
+        boolean any = false;
+        for (PaperBook.Group g : stats.calibration) {
+            if (g.settled == 0) continue;
+            any = true;
+            LinearLayout row = ui.row();
+            row.setPadding(0, ui.dp(6), 0, ui.dp(6));
+            row.addView(ui.text("We said " + g.name, 15, Ui.INK), ui.weight());
+            double gap = g.winRate() - g.ours();
+            int color = g.settled < 10 ? Ui.MUTED : Math.abs(gap) <= 0.10 ? Ui.YES : Ui.NO;
+            row.addView(ui.strong("won " + pct(g.winRate()) + " (" + g.wins + "/" + g.settled + ")", 15, color));
+            calibration.addView(row, ui.fill());
+        }
+        if (!any) calibration.addView(ui.text("Fills in once bets settle.", 15, Ui.MUTED));
+        board.addView(calibration, ui.fillWithGap(18));
+
+        groupSection(board, "By category", null, stats.byCategory.values());
+
+        List<JSONObject> open = new ArrayList<>();
+        List<JSONObject> done = new ArrayList<>();
+        for (JSONObject bet : bets) ("open".equals(bet.optString("status")) ? open : done).add(bet);
+        open.sort((a, b) -> a.optString("close").compareTo(b.optString("close")));
+        done.sort((a, b) -> Long.compare(b.optLong("settled"), a.optLong("settled")));
+        betList(board, "Recently graded", done, 25);
+        betList(board, "Open bets, closing soonest first", open, 40);
+
+        board.addView(ui.outlineButton("Reset scoreboard", Ui.NO, Ui.NO_LINE, () ->
+                new AlertDialog.Builder(this)
+                        .setTitle("Wipe all paper bets?")
+                        .setMessage("This deletes every logged pick and result. It can't be undone.")
+                        .setPositiveButton("Wipe", (d, w) -> {
+                            PaperRunner.clear(this);
+                            renderScoreboard(board, false);
+                        })
+                        .setNegativeButton("Cancel", null)
+                        .show()), ui.margins(MATCH, WRAP, 0, 8, 0, 0));
+    }
+
+    private void groupSection(LinearLayout board, String title, String note, java.util.Collection<PaperBook.Group> groups) {
+        board.addView(ui.headline(title, 21), ui.fillWithGap(note == null ? 10 : 4));
+        if (note != null) board.addView(ui.text(note, 14, Ui.MUTED), ui.fillWithGap(10));
+        LinearLayout card = ui.card();
+        boolean first = true;
+        for (PaperBook.Group g : groups) {
+            if (g.settled == 0 && g.open == 0) continue;
+            if (!first) card.addView(ui.divider());
+            first = false;
+            LinearLayout row = ui.column();
+            row.setPadding(0, ui.dp(8), 0, ui.dp(8));
+            LinearLayout top = ui.row();
+            top.addView(ui.strong(g.name, 15.5f, Ui.INK), ui.weight());
+            if (g.settled > 0) top.addView(ui.strong(signed(g.pnl()), 15.5f, g.pnl() >= 0 ? Ui.YES : Ui.NO));
+            row.addView(top);
+            String detail = g.settled == 0 ? g.open + " open, nothing settled yet"
+                    : "Won " + g.wins + "/" + g.settled + " (" + pct(g.winRate()) + ") · price implied "
+                    + pct(g.implied()) + " · " + signedPct(g.roi()) + (g.open > 0 ? " · " + g.open + " open" : "");
+            row.addView(ui.text(detail, 13.5f, Ui.MUTED));
+            card.addView(row, ui.fill());
+        }
+        if (first) card.addView(ui.text("Nothing yet.", 15, Ui.MUTED));
+        board.addView(card, ui.fillWithGap(18));
+    }
+
+    private void betList(LinearLayout board, String title, List<JSONObject> bets, int limit) {
+        if (bets.isEmpty()) return;
+        board.addView(ui.headline(title, 21), ui.fillWithGap(10));
+        LinearLayout card = ui.card();
+        for (int i = 0; i < Math.min(limit, bets.size()); i++) {
+            JSONObject bet = bets.get(i);
+            if (i > 0) card.addView(ui.divider());
+            LinearLayout row = ui.column();
+            row.setPadding(0, ui.dp(8), 0, ui.dp(8));
+            LinearLayout top = ui.row();
+            TextView name = ui.text(bet.optString("title"), 15, Ui.INK);
+            name.setMaxLines(2);
+            name.setEllipsize(TextUtils.TruncateAt.END);
+            top.addView(name, ui.weight());
+            String status = bet.optString("status");
+            double cost = bet.optDouble("cost", 0);
+            if (status.equals("open")) {
+                View closing = closeBadge(parseInstant(bet.optString("close")));
+                if (closing != null) top.addView(closing, ui.margins(WRAP, WRAP, 8, 0, 0, 0));
+            } else {
+                double result = bet.optDouble("payout", 0) - cost;
+                int fg = status.equals("won") ? Ui.YES : status.equals("void") ? Ui.MUTED : Ui.NO;
+                int bg = status.equals("won") ? Ui.YES_SOFT : status.equals("void") ? Ui.SOFT : Ui.NO_SOFT;
+                top.addView(ui.badge(status.equals("void") ? "Refunded" : signed(result), fg, bg), ui.margins(WRAP, WRAP, 8, 0, 0, 0));
+            }
+            row.addView(top);
+            JSONArray legs = bet.optJSONArray("legs");
+            String side = bet.optString("side").toUpperCase(Locale.ROOT);
+            String what = legs != null && legs.length() > 1 ? side + " on all " + legs.length() + " outcomes"
+                    : side + (legs != null && legs.length() == 1 ? " · " + legs.optJSONObject(0).optString("label") : "");
+            String detail = what + " · " + bet.optInt("contracts") + " × for " + money(cost) + " · "
+                    + PaperBook.kindLabel(bet.optString("kind"))
+                    + (bet.has("ourProb") && !bet.optString("kind").startsWith("FREE")
+                    ? " · we said " + pct(bet.optDouble("ourProb")) : "")
+                    + (bet.has("aiYes") ? " · AI " + pct(bet.optDouble("aiYes")) + " YES" : "");
+            row.addView(ui.text(detail, 13, Ui.MUTED));
+            card.addView(row, ui.fill());
+        }
+        if (bets.size() > limit) card.addView(ui.text("+" + (bets.size() - limit) + " more", 13, Ui.MUTED));
+        board.addView(card, ui.fillWithGap(18));
+    }
+
+    private static Instant parseInstant(String value) {
+        try { return Instant.parse(value); } catch (RuntimeException e) { return null; }
+    }
+
+    private static String signedPct(double share) {
+        if (Double.isNaN(share)) return "—";
+        return (share < 0 ? "−" : "+") + Math.round(Math.abs(share) * 100) + "%";
+    }
+
     private void showWatchlist() {
         LinearLayout content = page(Ui.BG);
         content.addView(ui.headline("Watchlist", 34), ui.fillWithGap(14));
@@ -1522,6 +1758,37 @@ public final class MarketEdgeActivity extends Activity {
         weatherSwitch.setOnCheckedChangeListener((v, on) -> preferences.edit().putBoolean("scan.weather", on).apply());
         scan.addView(weatherSwitch, ui.fill());
         content.addView(scan, ui.fillWithGap(14));
+
+        LinearLayout paper = ui.card();
+        paper.addView(ui.headline("Paper trading", 20), ui.fillWithGap(4));
+        paper.addView(ui.text("Logs every scanner pick as a fake bet and grades it when it settles. "
+                + "Runs about once an hour in the background. Uses Kalshi only, never your AI key.", 14, Ui.MUTED), ui.fillWithGap(8));
+        Switch paperSwitch = new Switch(this);
+        paperSwitch.setText("Log picks and grade them in the background");
+        paperSwitch.setTextSize(15);
+        paperSwitch.setTextColor(Ui.INK);
+        paperSwitch.setChecked(preferences.getBoolean("paper.on", true));
+        paperSwitch.setOnCheckedChangeListener((v, on) -> {
+            preferences.edit().putBoolean("paper.on", on).apply();
+            try { PaperRunner.schedule(this); } catch (RuntimeException ignored) { /* nothing to do */ }
+        });
+        paper.addView(paperSwitch, ui.fillWithGap(10));
+        paper.addView(ui.text("Fake bet size per pick", 14, Ui.INK), ui.fillWithGap(6));
+        LinearLayout stakeChips = ui.row();
+        Runnable[] drawStake = {null};
+        drawStake[0] = () -> {
+            stakeChips.removeAllViews();
+            float chosen = preferences.getFloat("paper.stake", 10f);
+            for (int dollars : new int[]{5, 10, 25, 100}) {
+                stakeChips.addView(ui.chip("$" + dollars, Math.abs(chosen - dollars) < 0.01, () -> {
+                    preferences.edit().putFloat("paper.stake", dollars).apply();
+                    drawStake[0].run();
+                }));
+            }
+        };
+        drawStake[0].run();
+        paper.addView(stakeChips, ui.fill());
+        content.addView(paper, ui.fillWithGap(14));
 
         LinearLayout cashCard = ui.card();
         cashCard.addView(ui.headline("Planning cash", 20), ui.fillWithGap(4));

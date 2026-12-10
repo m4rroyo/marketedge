@@ -33,7 +33,7 @@ jobs:
           curl -sSfL -o /tmp/json.jar https://repo1.maven.org/maven2/org/json/json/20240303/json-20240303.jar
           mkdir -p /tmp/logic
           javac -nowarn -cp /tmp/json.jar -d /tmp/logic android/src/Scanner.java android/src/KalshiClient.java \
-            android/src/Http.java android/src/WeatherResearch.java android/src/ClaudeResearch.java android/test/LogicTest.java
+            android/src/Http.java android/src/WeatherResearch.java android/src/ClaudeResearch.java android/src/PaperBook.java android/test/LogicTest.java
           java -cp /tmp/logic:/tmp/json.jar com.marketedge.app.LogicTest
 
       - name: Install Android SDK pieces
