@@ -412,7 +412,8 @@ public final class MarketEdgeActivity extends Activity {
         Instant now = Instant.now();
         int id = generation;
         return client.eventsClosingBetween(now, now.plus(Duration.ofDays(days)), known, 8, 200,
-                System.currentTimeMillis() + 45_000, () -> generation != id, message -> {});
+                System.currentTimeMillis() + 45_000, () -> generation != id,
+                Scanner.skipSet(preferences.getString("scan.skip", "Crypto")), message -> {});
     }
 
     private int closeWindow() {
@@ -1201,6 +1202,7 @@ public final class MarketEdgeActivity extends Activity {
         Scanner.Settings settings = new Scanner.Settings();
         settings.maxDays = preferences.getInt("scan.days", 14);
         settings.includeWeather = preferences.getBoolean("scan.weather", true);
+        settings.skip = Scanner.skipSet(preferences.getString("scan.skip", "Crypto"));
         activeScan = settings;
         background.submit(() -> {
             try {
@@ -1318,6 +1320,12 @@ public final class MarketEdgeActivity extends Activity {
             row.addView(ui.text("Scanned " + compact(lastScan.marketsChecked) + " markets at "
                     + DateTimeFormatter.ofPattern("h:mm a", Locale.US).withZone(ZoneId.systemDefault()).format(lastScan.finishedAt),
                     14, Ui.MUTED), ui.weight());
+            java.util.Set<String> skipped = Scanner.skipSet(preferences.getString("scan.skip", "Crypto"));
+            if (!skipped.isEmpty()) {
+                TextView skipLine = ui.text("Skipping " + String.join(", ", skipped) + " · change in Settings", 13, Ui.MUTED);
+                skipLine.setOnClickListener(v -> showTab(4));
+                status.addView(skipLine, ui.fillWithGap(6));
+            }
             TextView again = ui.chip("Scan again", false, this::startScan);
             row.addView(again);
             status.addView(row, ui.fillWithGap(12));
@@ -2176,7 +2184,32 @@ public final class MarketEdgeActivity extends Activity {
         weatherSwitch.setTextColor(Ui.INK);
         weatherSwitch.setChecked(preferences.getBoolean("scan.weather", true));
         weatherSwitch.setOnCheckedChangeListener((v, on) -> preferences.edit().putBoolean("scan.weather", on).apply());
-        scan.addView(weatherSwitch, ui.fill());
+        scan.addView(weatherSwitch, ui.fillWithGap(12));
+        scan.addView(ui.strong("Categories to scan", 14, Ui.INK), ui.fillWithGap(2));
+        scan.addView(ui.text("Dark = included. Leaving some out makes scans faster.", 13, Ui.MUTED), ui.fillWithGap(8));
+        LinearLayout categoryRows = ui.column();
+        Runnable[] drawCategories = {null};
+        drawCategories[0] = () -> {
+            categoryRows.removeAllViews();
+            java.util.Set<String> skip = Scanner.skipSet(preferences.getString("scan.skip", "Crypto"));
+            LinearLayout row = null;
+            for (int i = 0; i < Scanner.CATEGORIES.length; i++) {
+                if (i % 3 == 0) {
+                    row = ui.row();
+                    categoryRows.addView(row, ui.fillWithGap(8));
+                }
+                String name = Scanner.CATEGORIES[i];
+                String shortName = name.equals("Climate and Weather") ? "Weather" : name.equals("Science and Technology") ? "Sci & Tech" : name;
+                row.addView(ui.chip(shortName, !skip.contains(name), () -> {
+                    java.util.Set<String> now = Scanner.skipSet(preferences.getString("scan.skip", "Crypto"));
+                    if (!now.remove(name)) now.add(name);
+                    preferences.edit().putString("scan.skip", Scanner.skipString(now)).apply();
+                    drawCategories[0].run();
+                }));
+            }
+        };
+        drawCategories[0].run();
+        scan.addView(categoryRows, ui.fill());
         content.addView(scan, ui.fillWithGap(14));
 
         LinearLayout paper = ui.card();

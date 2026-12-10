@@ -45,7 +45,8 @@ final class KalshiClient {
      */
     List<JSONObject> eventsClosingBetween(Instant from, Instant to, Set<String> known, int maxPages, int maxEvents,
                                           long deadline, java.util.function.BooleanSupplier stop,
-                                          Scanner.Progress progress) throws Exception {
+                                          Set<String> skip, Scanner.Progress progress) throws Exception {
+        boolean noCrypto = skip.contains("Crypto");
         java.util.Map<String, Double> volume = new java.util.HashMap<>();
         String cursor = "";
         int seen = 0;
@@ -59,7 +60,7 @@ final class KalshiClient {
                 if (market == null || !Scanner.tradable(market)) continue;
                 seen++;
                 String event = market.optString("event_ticker");
-                if (event.isEmpty() || known.contains(event)) continue;
+                if (event.isEmpty() || known.contains(event) || (noCrypto && Scanner.looksCrypto(event))) continue;
                 double v = count(market, "volume_24h") + count(market, "volume") * 0.05;
                 volume.put(event, volume.getOrDefault(event, 0.0) + v);
             }
@@ -81,7 +82,8 @@ final class KalshiClient {
                 JSONArray rows = payload.optJSONArray("events");
                 for (int j = 0; rows != null && j < rows.length(); j++) {
                     JSONObject event = rows.optJSONObject(j);
-                    if (event != null && !event.optString("event_ticker").isEmpty()) events.add(event);
+                    if (event != null && !event.optString("event_ticker").isEmpty()
+                            && !skip.contains(event.optString("category"))) events.add(event);
                 }
             } catch (Exception skipped) {
                 // One bad batch shouldn't sink the rest.

@@ -118,6 +118,7 @@ final class PaperRunner {
             Scanner.Settings settings = new Scanner.Settings();
             settings.maxDays = prefs.getInt("scan.days", 14);
             settings.includeWeather = prefs.getBoolean("scan.weather", true);
+            settings.skip = Scanner.skipSet(prefs.getString("scan.skip", "Crypto"));
             Scanner.Result result = Scanner.scan(client, settings, message -> {});
             List<Scanner.Opportunity> picks = new ArrayList<>(result.opportunities);
             for (JSONObject event : result.events) {

@@ -56,6 +56,32 @@ final class Scanner {
         boolean includeWeather = true;
         /** Set from the UI to wrap up early with whatever has been found. */
         volatile boolean stop;
+        /** Kalshi categories to leave out, like "Crypto". */
+        java.util.Set<String> skip = new java.util.HashSet<>();
+    }
+
+    static final String[] CATEGORIES = {"Politics", "Elections", "Economics", "Financials", "Crypto", "Climate and Weather",
+            "Sports", "Entertainment", "Science and Technology", "Companies", "World", "Health", "Social",
+            "Transportation", "Mentions"};
+
+    static java.util.Set<String> skipSet(String stored) {
+        java.util.Set<String> set = new java.util.HashSet<>();
+        if (stored == null) return set;
+        for (String part : stored.split("\\|")) if (!part.trim().isEmpty()) set.add(part.trim());
+        return set;
+    }
+
+    static String skipString(java.util.Set<String> set) {
+        return String.join("|", set);
+    }
+
+    /** Crypto series tickers, so they can be dropped before we spend time loading their events. */
+    static boolean looksCrypto(String eventTicker) {
+        String t = eventTicker.toUpperCase(java.util.Locale.ROOT);
+        for (String coin : new String[]{"BTC", "ETH", "SOL", "XRP", "DOGE", "SHIBA", "SHIB", "BNB", "ADA", "LTC", "AVAX", "HYPE", "SUI", "LINK"}) {
+            if (t.startsWith("KX" + coin) && !t.startsWith("KXSOLAR")) return true;
+        }
+        return false;
     }
 
     static final class Result {
@@ -98,9 +124,13 @@ final class Scanner {
             for (JSONObject event : result.events) known.add(event.optString("event_ticker"));
             Instant start = Instant.now();
             result.events.addAll(client.eventsClosingBetween(start, start.plusSeconds(settings.maxDays * 86400L), known,
-                    10, 300, System.currentTimeMillis() + 60_000, () -> settings.stop, progress));
+                    10, 300, System.currentTimeMillis() + 60_000, () -> settings.stop, settings.skip, progress));
         } catch (Exception ignored) {
             // Keep what the main pass found.
+        }
+        if (!settings.skip.isEmpty()) {
+            result.events.removeIf(event -> settings.skip.contains(event.optString("category"))
+                    || (settings.skip.contains("Crypto") && looksCrypto(event.optString("event_ticker"))));
         }
         progress.update("Crunching " + result.events.size() + " events…");
         Instant now = Instant.now();
@@ -117,7 +147,7 @@ final class Scanner {
                 mover(event, market, found);
             }
         }
-        if (settings.includeWeather) {
+        if (settings.includeWeather && !settings.skip.contains("Climate and Weather")) {
             for (WeatherResearch.City city : WeatherResearch.City.values()) {
                 if (settings.stop) break;
                 progress.update("Running the weather model for " + city.label + "…");
