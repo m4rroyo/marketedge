@@ -221,3 +221,17 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# MarketEdge local data and frontend outputs
+node_modules/
+frontend/dist/
+marketedge*.db
+marketedge*.db-*
+!.env.example
+
+# Android signing material and generated files
+android/build/
+*.jks
+*.keystore
+marketedge-*.secret
+marketedge-vault.key

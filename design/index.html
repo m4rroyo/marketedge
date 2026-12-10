@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MarketEdge · Android design studies</title>
+<style>
+:root{color-scheme:dark;font-family:Inter,system-ui,sans-serif;color:#eef0f6;background:#0f1014}
+*{box-sizing:border-box}body{margin:0}main{max-width:1240px;margin:auto;padding:54px 24px 36px}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(34px,5vw,56px);letter-spacing:-.07em;font-weight:670}
+.intro{margin:9px 0 32px;color:#acb1bf;max-width:615px;line-height:1.55}
+.gallery{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px}
+.study{min-width:0}.study>h2{font-size:19px;font-weight:640;margin-bottom:5px}.study>p{font-size:13px;color:#acb1bf;margin-bottom:15px}
+.phone{--bg:#111a17;--card:#1b2a24;--line:#36483f;--accent:#b8e791;--muted:#b3c3b7;display:flex;flex-direction:column;height:600px;border:1px solid var(--line);border-radius:26px;overflow:hidden;background:var(--bg);box-shadow:0 18px 52px #0006}
+.phone.desk{--bg:#141623;--card:#202338;--line:#383e5a;--accent:#d0c4ff;--muted:#bac0d8}
+.phone.lab{--bg:#162028;--card:#22313b;--line:#3a4f5d;--accent:#ffd19c;--muted:#bdd0dc}
+header{padding:17px 16px 10px;display:flex;align-items:center;justify-content:space-between}
+.brand{font-size:17px;letter-spacing:-.035em;font-weight:700}.mode{color:var(--muted);font-size:10px}
+.screen{overflow:auto;flex:1;padding:4px 14px 15px}.screen h3{font-size:24px;letter-spacing:-.05em;line-height:1.13;margin:5px 0 10px;font-weight:625}
+.small{color:var(--muted);font-size:12px;line-height:1.45}.section{font-size:13px;font-weight:670;margin:15px 0 8px}
+.card{border:1px solid var(--line);border-radius:15px;background:var(--card);padding:13px;margin:8px 0}
+.hero{padding:15px}.kicker{font-size:10px;letter-spacing:.085em;text-transform:uppercase;color:var(--accent);font-weight:750}
+.decision{font-size:19px;margin:6px 0;font-weight:680}.row{display:flex;gap:8px;align-items:center;justify-content:space-between}.row>span:first-child{min-width:0}
+.tiles{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:7px}.tile{padding:10px;border:1px solid var(--line);border-radius:11px}.tile strong{display:block;font-size:19px;margin-top:3px}
+.scale{position:relative;height:8px;border-radius:8px;background:var(--line);margin:13px 0 6px}
+.scale em{position:absolute;inset:0 auto 0 79%;width:11%;border-radius:8px;background:var(--accent);opacity:.38}
+.scale b,.scale i{position:absolute;top:-3px;width:3px;height:14px;background:#f4f3f0;border-radius:3px;left:76%}.scale b{left:83%;background:var(--accent)}
+button{background:var(--card);color:inherit;border:1px solid var(--line);border-radius:9px;padding:8px 10px;font-family:inherit;font-weight:600;font-size:12px;cursor:pointer}
+button:hover{border-color:var(--accent)}button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.primary{color:var(--bg);background:var(--accent);border-color:transparent;font-weight:750}.full{width:100%;margin-top:10px}
+nav{display:grid;grid-template-columns:repeat(4,1fr);gap:2px;padding:7px;background:var(--bg);border-top:1px solid var(--line)}
+nav button{background:transparent;border-color:transparent;font-size:10px;padding:8px 1px;color:var(--muted)}
+nav button[aria-pressed=true]{background:var(--card);color:var(--accent)}
+.chips{display:flex;gap:5px;margin:9px 0 3px;flex-wrap:wrap}.chip{border-radius:30px;padding:5px 8px}.chip[aria-pressed=true]{color:var(--bg);background:var(--accent)}
+.event .row{margin:10px 0 2px}.event strong{font-size:14px}.event button{white-space:nowrap}
+input[type=range]{width:100%;accent-color:var(--accent);margin:10px 0}
+.callout{border-left:2px solid var(--accent);padding-left:9px;margin:10px 0}
+.meta{margin-top:20px;color:#aeb1be;font-size:12px}
+@media(max-width:900px){.gallery{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:620px){main{padding:25px 16px}.gallery{grid-template-columns:1fr;max-width:440px;margin:auto}.phone{height:590px}}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
+</style>
+<main>
+<h1>MarketEdge design studies</h1>
+<p class="intro">Three directions for the native Android app. Try each screen’s tabs, open a contract, and adjust the calculator. All prices and forecasts here are illustrative.</p>
+<div class="gallery" id="gallery"></div>
+<p class="meta">Sample scenario · Denver daily high above 62°F · NO ask 74¢ plus a 2¢ estimated fee · 83% model win estimate</p>
+</main>
+<script>
+const studies=[
+ {name:'Signal Brief', subtitle:'A verdict-first scanner', key:'brief', start:'Scanner'},
+ {name:'Event Desk', subtitle:'Discover by category and compare outcomes', key:'desk', start:'Explore'},
+ {name:'Scenario Lab', subtitle:'Work through the cash math interactively', key:'lab', start:'Calculator'}
+];
+const tabs=['Scanner','Explore','Calculator','Settings'];
+const money=value=>'$'+value.toFixed(2);
+const verdict='<span class="kicker">Denver · Weather</span><div class="decision">Lean NO</div><p class="small">Our forecast clears the fee-inclusive price. A warmer day than modeled could erase the edge.</p>';
+const odds='<div class="tiles"><div class="tile"><span class="small">Model win estimate</span><strong>83%</strong></div><div class="tile"><span class="small">Break-even</span><strong>76%</strong></div></div><div class="scale" role="img" aria-label="Break-even 76 percent, model estimate 83 percent, temperature sensitivity 79 to 90 percent"><em></em><i></i><b></b></div><div class="row small"><span>79% sensitivity low</span><span>90% high</span></div>';
+function setScreen(phone, name){
+ const screen=phone.querySelector('.screen'); screen.scrollTop=0;
+ phone.querySelectorAll('nav button').forEach(button=>button.setAttribute('aria-pressed',button.textContent===name));
+ if(name==='Scanner'){
+  screen.innerHTML='<h3>Opportunity scanner</h3><p class="small">Ranked by model edge after estimated fees.</p><div class="card hero">'+verdict+odds+'<button class="primary full" data-go="Calculator">Model a NO entry</button></div><div class="section">Also checked</div><div class="card"><div class="row"><strong>Chicago daily high</strong><span class="small">Pass</span></div><p class="small">The edge disappears in the temperature sensitivity check.</p></div>';
+ } else if(name==='Explore'){
+  screen.innerHTML='<h3>Explore events</h3><div class="chips" aria-label="Market categories"></div><div class="events"></div>';
+  const filters=['All','Weather','Economy','Sports'];
+  const entries=[
+   {name:'Denver daily high',category:'Weather',rows:[['Above 62°F','YES 27¢','NO 74¢'],['Above 64°F','YES 17¢','NO 84¢']]},
+   {name:'US gas prices this week',category:'Economy',rows:[['Above $3.40','YES 46¢','NO 55¢']]},
+   {name:'Saturday match total',category:'Sports',rows:[['Over 2.5 goals','YES 53¢','NO 48¢']]}
+  ];
+  function filter(value){
+   screen.querySelectorAll('.chip').forEach(x=>x.setAttribute('aria-pressed',x.textContent===value));
+   screen.querySelector('.events').innerHTML=entries.filter(e=>value==='All'||e.category===value).map(e=>'<div class="card event"><span class="kicker">'+e.category+'</span><h3>'+e.name+'</h3>'+e.rows.map(r=>'<div class="row small"><span>'+r[0]+'</span><span>'+r[1]+' · '+r[2]+'</span></div>').join('')+(e.category==='Weather'?'<button class="full" data-go="Calculator">Inspect first outcome</button>':'<p class="small callout">Independent forecast unavailable</p>')+'</div>').join('');
+  }
+  filters.forEach(item=>{const option=document.createElement('button');option.className='chip';option.textContent=item;option.onclick=()=>filter(item);screen.querySelector('.chips').append(option)});
+  filter('Weather');
+ } else if(name==='Calculator'){
+  screen.innerHTML='<h3>Plan a trade</h3><div class="card">'+verdict+'</div><div class="card"><div class="row"><label for="'+phone.dataset.key+'-units">Contracts</label><strong class="quantity"></strong></div><input id="'+phone.dataset.key+'-units" type="range" min="1" max="100" value="20"><p class="small">Planning cash $100 · NO ask 74¢ + 2¢ fee per contract in this simplified mockup</p><div class="tiles figures"></div><p class="small callout">Model odds are illustrative. Loss remains possible.</p></div>';
+  const slider=screen.querySelector('input');
+  function recalc(){const qty=Number(slider.value),cost=qty*.76,kept=100-cost;
+   screen.querySelector('.quantity').textContent=qty;
+   screen.querySelector('.figures').innerHTML=[['Max loss',cost],['Max gain',qty-cost],['Balance if it loses',kept],['Balance if it wins',kept+qty]].map(([label,value])=>'<div class="tile"><span class="small">'+label+'</span><strong>'+money(value)+'</strong></div>').join('');
+  }slider.oninput=recalc;recalc();
+ }else{
+  screen.innerHTML='<h3>Settings</h3><div class="card"><div class="row"><span>Planning cash</span><strong>$100</strong></div></div><div class="card"><div class="row"><span>Model coverage</span><strong>Weather</strong></div><p class="small">Supported contracts report their model source and how sensitive the result is to a change in the forecast.</p></div>';
+ }
+}
+studies.forEach(study=>{
+ const article=document.createElement('article');article.className='study';
+ article.innerHTML='<h2>'+study.name+'</h2><p>'+study.subtitle+'</p><div class="phone '+study.key+'" data-key="'+study.key+'"><header><span class="brand">MarketEdge</span><span class="mode">Design mockup</span></header><div class="screen"></div><nav aria-label="'+study.name+' tabs">'+tabs.map(tab=>'<button data-go="'+tab+'">'+tab+'</button>').join('')+'</nav></div>';
+ document.querySelector('#gallery').append(article);
+ const phone=article.querySelector('.phone');
+ phone.addEventListener('click',event=>{const button=event.target.closest('[data-go]');if(button)setScreen(phone,button.dataset.go)});
+ setScreen(phone,study.start);
+});
+</script>
+</html>
