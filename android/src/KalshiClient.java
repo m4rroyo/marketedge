@@ -1,14 +1,9 @@
 package com.marketedge.app;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -34,6 +29,11 @@ final class KalshiClient {
         return get("/events?status=open&limit=100" + (cursor.isEmpty() ? "" : "&cursor=" + encode(cursor)));
     }
 
+    JSONObject eventsWithMarkets(String cursor, int limit) throws Exception {
+        return get("/events?status=open&with_nested_markets=true&limit=" + limit
+                + (cursor.isEmpty() ? "" : "&cursor=" + encode(cursor)));
+    }
+
     JSONObject event(String ticker) throws Exception {
         return get("/events/" + encode(ticker) + "?with_nested_markets=true").getJSONObject("event");
     }
@@ -55,28 +55,33 @@ final class KalshiClient {
     }
 
     static JSONObject jsonFrom(String address) throws Exception {
-        HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
-        connection.setConnectTimeout(10000);
-        connection.setReadTimeout(10000);
-        connection.setInstanceFollowRedirects(false);
-        connection.setRequestProperty("Accept", "application/json");
-        connection.setRequestProperty("User-Agent", "MarketEdge Android/0.3");
-        try {
-            int status = connection.getResponseCode();
-            if (status != 200) throw new IOException("Provider returned HTTP " + status);
-            try (InputStream input = connection.getInputStream();
-                 ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
-                byte[] buffer = new byte[8192];
-                int count;
-                while ((count = input.read(buffer)) != -1) {
-                    if (bytes.size() + count > 4_000_000) throw new IOException("Response too large");
-                    bytes.write(buffer, 0, count);
-                }
-                return new JSONObject(new String(bytes.toByteArray(), StandardCharsets.UTF_8));
-            }
-        } finally {
-            connection.disconnect();
-        }
+        return Http.getJson(address, null);
+    }
+
+    /** Reads a count such as volume, preferring the newer fixed-point "_fp" field. */
+    static double count(JSONObject row, String key) {
+        BigDecimal modern = decimal(row.optString(key + "_fp", ""));
+        if (modern != null) return modern.doubleValue();
+        BigDecimal legacy = decimal(row.optString(key, ""));
+        return legacy == null ? 0 : legacy.doubleValue();
+    }
+
+    /** Last traded or previous-day price in dollars, or null. */
+    static BigDecimal anyPrice(JSONObject row, String key) {
+        BigDecimal modern = decimal(row.optString(key + "_dollars", ""));
+        BigDecimal legacy = decimal(row.optString(key, ""));
+        BigDecimal value = modern != null ? modern : legacy == null ? null : legacy.movePointLeft(2);
+        return value != null && value.signum() >= 0 && value.compareTo(ONE) <= 0 ? value : null;
+    }
+
+    static BigDecimal fee(BigDecimal price, int contracts) {
+        return FEE_RATE.multiply(price).multiply(ONE.subtract(price)).multiply(BigDecimal.valueOf(contracts))
+                .setScale(2, RoundingMode.CEILING);
+    }
+
+    /** Price plus estimated taker fee per contract, assuming a 100-contract order. */
+    static BigDecimal allIn(BigDecimal price) {
+        return price.add(fee(price, 100).divide(BigDecimal.valueOf(100), 4, RoundingMode.CEILING));
     }
 
     static BigDecimal price(JSONObject row, String side) {

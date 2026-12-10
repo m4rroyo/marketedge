@@ -1,0 +1,86 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main, "claude/**"]
+    paths: ["android/**", ".github/workflows/android.yml"]
+  pull_request:
+    paths: ["android/**", ".github/workflows/android.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      HAS_KEYSTORE: ${{ secrets.MARKETEDGE_KEYSTORE_B64 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Check the money math
+        run: |
+          curl -sSfL -o /tmp/json.jar https://repo1.maven.org/maven2/org/json/json/20240303/json-20240303.jar
+          mkdir -p /tmp/logic
+          javac -nowarn -cp /tmp/json.jar -d /tmp/logic android/src/Scanner.java android/src/KalshiClient.java \
+            android/src/Http.java android/src/WeatherResearch.java android/src/ClaudeResearch.java android/test/LogicTest.java
+          java -cp /tmp/logic:/tmp/json.jar com.marketedge.app.LogicTest
+
+      - name: Install Android SDK pieces
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-35" "build-tools;35.0.0" > /dev/null
+
+      # Keeps one signing key between builds so new APKs install over old ones.
+      # For a permanent key, add MARKETEDGE_KEYSTORE_B64 and MARKETEDGE_KEYSTORE_PASSWORD repo secrets.
+      - name: Restore signing key
+        if: env.HAS_KEYSTORE != 'true'
+        uses: actions/cache@v4
+        with:
+          path: android/build/local-signing.jks
+          key: marketedge-signing-v1
+
+      - name: Use signing key from secrets
+        if: env.HAS_KEYSTORE == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.MARKETEDGE_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.MARKETEDGE_KEYSTORE_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "MARKETEDGE_ANDROID_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          echo "MARKETEDGE_ANDROID_STOREPASS=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        run: |
+          export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          export ANDROID_PLATFORM_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+          export MARKETEDGE_VERSION_CODE=$((GITHUB_RUN_NUMBER + 10))
+          ./android/build-apk.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MarketEdge-apk
+          path: android/build/MarketEdge.apk
+
+      - name: Publish download link
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_REF_NAME" == "main" ]]; then
+            tag=latest-apk; title="MarketEdge (latest)"; extra=""
+          else
+            tag=preview-apk; title="MarketEdge preview (${GITHUB_REF_NAME})"; extra="--prerelease"
+          fi
+          gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" android/build/MarketEdge.apk --target "$GITHUB_SHA" --title "$title" $extra \
+            --notes "Built from ${GITHUB_SHA::7}. On your Android phone: tap MarketEdge.apk below, then open it to install."

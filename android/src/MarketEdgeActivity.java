@@ -2,92 +2,102 @@ package com.marketedge.app;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
-import android.graphics.Canvas;
-import android.graphics.Paint;
-import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
+import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
-import android.widget.ArrayAdapter;
-import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
-import android.widget.Spinner;
 import android.widget.SeekBar;
-import android.widget.AdapterView;
 import android.widget.Switch;
 import android.widget.TextView;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.text.NumberFormat;
-import java.time.LocalTime;
+import java.time.Instant;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.Deque;
 import java.util.HashMap;
-import java.util.Map;
-import java.util.LinkedHashSet;
-import java.util.Set;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
 public final class MarketEdgeActivity extends Activity {
-    private static final String[] TAB_LABELS = {"Scanner", "Markets", "Watchlist", "Settings"};
-    private static final String[] THEME_NAMES = {"Graphite", "Midnight blue", "Deep forest"};
-    private static final int[][] COLORS = {
-        {0xff101114, 0xff1a1c21, 0xffd3fa76},
-        {0xff101622, 0xff192339, 0xffaacaff},
-        {0xff101b16, 0xff1b2a23, 0xffa9e5cc}
-    };
-    private static final int TEXT = 0xfff3f3f3;
-    private static final int MUTED = 0xffadb2bd;
-    private static final int MATCH = -1;
-    private static final int WRAP = -2;
+    private static final String[] TABS = {"Explore", "Edges", "Watchlist", "Settings"};
+    private static final String[] TAB_ICONS = {"ic_explore", "ic_bolt", "ic_star", "ic_settings"};
+    private static final int MATCH = Ui.MATCH;
+    private static final int WRAP = Ui.WRAP;
 
+    private Ui ui;
     private final KalshiClient client = new KalshiClient();
-    private final Map<String, WeatherResearch.Estimate> research = new HashMap<>();
-    private String forecastFetched;
-    private long forecastFetchedAt;
-    private boolean showingResearch;
-    private WeatherResearch.City selectedCity = WeatherResearch.City.NYC;
-    private final List<JSONObject> discoveredEvents = new ArrayList<>();
-    private String selectedCategory = "All";
-    private JSONObject parentEvent;
-    private final ExecutorService network = Executors.newFixedThreadPool(2);
+    private final ExecutorService network = Executors.newFixedThreadPool(3);
+    private final ExecutorService background = Executors.newSingleThreadExecutor();
+    private final Handler main = new Handler(Looper.getMainLooper());
     private SharedPreferences preferences;
+    private Vault vault;
+
     private FrameLayout body;
-    private TextView header;
-    private TextView status;
-    private final Button[] tabs = new Button[TAB_LABELS.length];
-    private LinearLayout content;
+    private final LinearLayout[] navItems = new LinearLayout[TABS.length];
     private int tab;
     private int generation;
-    private int[] colors;
-    private String cursor = "";
-    private boolean showingDetail;
+    private Runnable current;
+    private final Deque<Runnable> history = new ArrayDeque<>();
+
+    // Explore state
+    private final List<JSONObject> events = new ArrayList<>();
+    private String eventsCursor = "";
+    private boolean eventsLoaded;
+    private String category = "For you";
+    private String query = "";
+    private int exploreShown = 15;
+
+    // Scanner state
+    private Scanner.Result lastScan;
+    private boolean scanning;
+    private String scanStatus = "";
+    private Runnable scanListener;
+    private String edgeFilter = "All";
+    private final Map<String, WeatherResearch.Estimate> weather = new HashMap<>();
+    private final Map<String, ClaudeResearch.Result> aiCache = new HashMap<>();
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        ui = new Ui(this);
         preferences = getSharedPreferences("MarketEdgeNative", MODE_PRIVATE);
-        if (state != null) tab = state.getInt("tab", 0);
+        vault = new Vault(preferences);
         buildShell();
-        showTab(tab);
+        showTab(state == null ? 0 : state.getInt("tab", 0));
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
@@ -98,117 +108,105 @@ public final class MarketEdgeActivity extends Activity {
     @Override protected void onDestroy() {
         generation++;
         network.shutdownNow();
+        background.shutdownNow();
         super.onDestroy();
     }
 
+    // ---------------------------------------------------------------- shell & navigation
+
     private void buildShell() {
-        colors = COLORS[preferences.getInt("theme", 0)];
-        LinearLayout root = stack();
-        root.setBackgroundColor(colors[0]);
-        getWindow().setStatusBarColor(colors[0]);
-        getWindow().setNavigationBarColor(colors[1]);
+        LinearLayout root = ui.column();
+        root.setBackgroundColor(Ui.SURFACE);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= 35) {
                 android.graphics.Insets safe = insets.getInsets(WindowInsets.Type.systemBars()
-                        | WindowInsets.Type.displayCutout());
+                        | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
                 view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
             }
             return insets;
         });
-
-        LinearLayout toolbar = stack();
-        toolbar.setPadding(dp(20), dp(12), dp(20), dp(10));
-        header = label("MarketEdge", 24, TEXT);
-        header.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        toolbar.addView(header);
-        status = label("Kalshi market data", 12, colors[2]);
-        toolbar.addView(status);
-        root.addView(toolbar);
         body = new FrameLayout(this);
+        body.setBackgroundColor(Ui.BG);
         root.addView(body, new LinearLayout.LayoutParams(MATCH, 0, 1));
-
-        LinearLayout navigation = new LinearLayout(this);
-        navigation.setBackgroundColor(colors[1]);
-        navigation.setPadding(dp(4), dp(4), dp(4), dp(4));
-        for (int i = 0; i < tabs.length; i++) {
+        root.addView(ui.divider());
+        LinearLayout nav = ui.row();
+        nav.setBackgroundColor(Ui.SURFACE);
+        nav.setPadding(ui.dp(6), ui.dp(6), ui.dp(6), ui.dp(8));
+        for (int i = 0; i < TABS.length; i++) {
             final int index = i;
-            Button button = button(TAB_LABELS[i], () -> showTab(index));
-            button.setPadding(0, 0, 0, 0);
-            button.setMinWidth(0);
-            button.setTextSize(12);
-            tabs[i] = button;
-            navigation.addView(button, new LinearLayout.LayoutParams(0, dp(52), 1));
+            LinearLayout item = ui.column();
+            item.setGravity(Gravity.CENTER);
+            item.addView(ui.plainIcon(TAB_ICONS[i], Ui.MUTED, 24));
+            TextView label = ui.strong(TABS[i], 12, Ui.MUTED);
+            label.setGravity(Gravity.CENTER);
+            item.addView(label);
+            ui.clickable(item, ui.shape(Ui.SURFACE, 16, 0), () -> showTab(index));
+            item.setContentDescription(TABS[i]);
+            navItems[i] = item;
+            nav.addView(item, new LinearLayout.LayoutParams(0, ui.dp(56), 1));
         }
-        root.addView(navigation, new LinearLayout.LayoutParams(MATCH, WRAP));
+        root.addView(nav, ui.fill());
         setContentView(root);
         root.requestApplyInsets();
     }
 
-    private int dp(int value) {
-        return (int) (getResources().getDisplayMetrics().density * value + .5f);
-    }
-
-    private LinearLayout stack() {
-        LinearLayout layout = new LinearLayout(this);
-        layout.setOrientation(LinearLayout.VERTICAL);
-        return layout;
-    }
-
-    private TextView label(String value, int size, int color) {
-        TextView view = new TextView(this);
-        view.setText(value);
-        view.setTextColor(color);
-        view.setTextSize(size);
-        view.setLineSpacing(dp(3), 1);
-        return view;
-    }
-
-    private Button button(String label, Runnable action) {
-        Button view = new Button(this);
-        view.setAllCaps(false);
-        view.setText(label);
-        view.setTextColor(colors[2]);
-        view.setBackgroundTintList(ColorStateList.valueOf(colors[1]));
-        view.setOnClickListener(v -> action.run());
-        return view;
-    }
-
-    private void panel(String title, String description) {
-        TextView name = label(title, 19, TEXT);
-        name.setPadding(0, dp(12), 0, dp(5));
-        content.addView(name);
-        if (!description.isEmpty()) {
-            TextView copy = label(description, 14, MUTED);
-            copy.setPadding(0, 0, 0, dp(10));
-            content.addView(copy);
-        }
-    }
-
-    private void screen(String title) {
-        generation++;
-        body.removeAllViews();
-        header.setText(title);
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        content = stack();
-        content.setPadding(dp(18), dp(6), dp(18), dp(14));
-        scroll.addView(content, new ScrollView.LayoutParams(MATCH, WRAP));
-        body.addView(scroll, new FrameLayout.LayoutParams(MATCH, MATCH));
-    }
-
     private void showTab(int next) {
         tab = next;
-        showingDetail = false;
-        showingResearch = false;
-        for (int i = 0; i < tabs.length; i++) {
-            tabs[i].setSelected(i == tab);
-            tabs[i].setTextColor(i == tab ? colors[2] : MUTED);
-            tabs[i].setBackgroundTintList(ColorStateList.valueOf(i == tab ? colors[0] : colors[1]));
+        history.clear();
+        for (int i = 0; i < navItems.length; i++) {
+            int color = i == tab ? Ui.INK : Ui.MUTED;
+            ((ImageView) navItems[i].getChildAt(0)).setImageTintList(ColorStateList.valueOf(color));
+            ((TextView) navItems[i].getChildAt(1)).setTextColor(color);
         }
-        if (tab == 2) showWatchlist();
-        else if (tab == 3) showSettings();
-        else if (tab == 0) showScanner();
-        else showMarkets();
+        if (tab == 0) show(this::showExplore);
+        else if (tab == 1) show(this::showEdges);
+        else if (tab == 2) show(this::showWatchlist);
+        else show(this::showSettings);
+    }
+
+    private void show(Runnable screen) {
+        current = screen;
+        screen.run();
+    }
+
+    private void open(Runnable screen) {
+        if (current != null) history.push(current);
+        show(screen);
+    }
+
+    private void goBack() {
+        if (!history.isEmpty()) show(history.pop());
+        else if (tab != 0) showTab(0);
+        else finish();
+    }
+
+    @Override public void onBackPressed() {
+        goBack();
+    }
+
+    /** Clears the body and returns a scrolling column for the new screen. */
+    private LinearLayout page(int background) {
+        generation++;
+        scanListener = null;
+        body.removeAllViews();
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(background);
+        LinearLayout content = ui.column();
+        content.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), ui.dp(28));
+        scroll.addView(content, new ScrollView.LayoutParams(MATCH, WRAP));
+        body.addView(scroll, new FrameLayout.LayoutParams(MATCH, MATCH));
+        return content;
+    }
+
+    private LinearLayout backBar(LinearLayout content, View right) {
+        LinearLayout bar = ui.row();
+        bar.addView(ui.roundIcon("ic_back", "Back", this::goBack));
+        View spacer = new View(this);
+        bar.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1));
+        if (right != null) bar.addView(right);
+        content.addView(bar, ui.fillWithGap(14));
+        return bar;
     }
 
     private <T> void request(Callable<T> work, Consumer<T> success, Consumer<Exception> failure) {
@@ -223,269 +221,129 @@ public final class MarketEdgeActivity extends Activity {
         });
     }
 
-    private String[] spreadOptions = {"Tight · 3¢ or less", "Balanced · 6¢ or less", "Broad · 10¢ or less"};
-    private int spreadChoice = 1;
-    private ScanResult lastScan;
-    private String lastScanTime;
-
-    private void showScanner() {
-        screen("MarketEdge");
-        status.setText("Kalshi opportunity scanner");
-        panel("Our weather odds", "Compare an independent forecast with the price of buying YES or NO.");
-        WeatherResearch.City[] cities = WeatherResearch.City.values();
-        String[] cityNames = new String[cities.length];
-        for (int i = 0; i < cities.length; i++) cityNames[i] = cities[i].label;
-        Spinner cityChoice = select(cityNames);
-        cityChoice.setSelection(selectedCity.ordinal());
-        cityChoice.setContentDescription("Forecast city");
-        content.addView(cityChoice, new LinearLayout.LayoutParams(MATCH, dp(48)));
-        Button researchButton = button("Find weather opportunities", () -> {
-            selectedCity = cities[cityChoice.getSelectedItemPosition()];
-            showWeatherResearch();
-        });
-        researchButton.setTextColor(colors[0]);
-        researchButton.setBackgroundTintList(ColorStateList.valueOf(colors[2]));
-        content.addView(researchButton, new LinearLayout.LayoutParams(MATCH, dp(56)));
-        panel("Review market prices",
-                "Compare live buy and sell quotes. A tight spread can make a contract easier to enter, but it cannot tell you who will win.");
-        Spinner choice = select(spreadOptions);
-        choice.setSelection(spreadChoice);
-        choice.setContentDescription("Maximum bid–ask spread");
-        content.addView(choice, new LinearLayout.LayoutParams(MATCH, dp(52)));
-        Button scan = button("Scan live markets", () -> {
-            spreadChoice = choice.getSelectedItemPosition();
-            showScanResults(spreadChoice);
-        });
-        scan.setTextColor(colors[0]);
-        scan.setBackgroundTintList(ColorStateList.valueOf(colors[2]));
-        content.addView(scan, new LinearLayout.LayoutParams(MATCH, dp(56)));
-        content.addView(button("How to read the scanner", () -> new AlertDialog.Builder(this)
-                .setTitle("What the scanner measures")
-                .setMessage("The bid is the best listed price to sell. The ask is the best listed price to buy. "
-                        + "The difference is the spread. This scan ranks narrower YES spreads first.\n\n"
-                        + "A match is a market to review. Without an independent forecast, MarketEdge cannot tell "
-                        + "whether its price represents a good bet.")
-                .setPositiveButton("Got it", null).show()));
+    private void toast(String message) {
+        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show();
     }
 
-    private void showWeatherResearch() {
-        showingResearch = true;
-        screen(selectedCity.label + " weather");
-        status.setText("Fetching Kalshi rules and GFS ensemble…");
-        content.addView(button("Back to scanner", () -> showTab(0)));
-        request(() -> WeatherResearch.scan(client, selectedCity), estimates -> {
-            research.clear();
-            forecastFetched = timeNow();
-            forecastFetchedAt = android.os.SystemClock.elapsedRealtime();
-            for (WeatherResearch.Estimate estimate : estimates) {
-                research.put(estimate.market.optString("ticker"), estimate);
-            }
-            renderWeatherResearch(estimates);
-        }, error -> {
-            status.setText("Forecast unavailable");
-            panel("Could not load independent odds", "Kalshi or Open-Meteo was unavailable. Try again when you have a connection.");
-            content.addView(button("Retry forecast", this::showWeatherResearch));
-        });
-    }
+    // ---------------------------------------------------------------- explore
 
-    private void renderWeatherResearch(List<WeatherResearch.Estimate> estimates) {
-        status.setText("Data retrieved " + forecastFetched);
-        panel("Model estimates", "GFS forecasts via Open-Meteo for future daily-high contracts. "
-                + "Each estimate counts the runs that satisfy the contract. An estimate is uncalibrated, and runs can share errors.");
-        if (estimates.isEmpty()) {
-            panel("No supported contracts right now", "The model needs a future daily-high contract with matching station rules and at least 25 forecast members.");
-        }
-        for (WeatherResearch.Estimate estimate : estimates) {
-            panel(estimate.market.optString("title"), decision(estimate));
-            content.addView(button("See odds and trade math", () -> showDetail(estimate.market)));
-        }
-    }
-
-    private static String decision(WeatherResearch.Estimate estimate) {
-        boolean yes = estimate.bestSideIsYes();
-        if (!estimate.clearsStress(yes) && estimate.clearsStress(!yes)) yes = !yes;
-        if (estimate.clearsStress(yes)) {
-            return "Lean " + (yes ? "YES" : "NO") + " · " + percent(estimate.probability(yes))
-                    + " model odds. The estimate clears the fee-inclusive price across the ±1°F scenarios.";
-        }
-        if (estimate.expectedValue(yes) > 0) {
-            return "Pass for now · " + (yes ? "YES" : "NO")
-                    + " has a model edge at this price, but a 1°F shift can erase it.";
-        }
-        return "Pass for now · Neither quoted side clears break-even in this model.";
-    }
-
-    private void showOdds(WeatherResearch.Estimate estimate, boolean yes, LinearLayout target) {
-        String side = yes ? "Buy YES" : "Buy NO";
-        BigDecimal cost = estimate.cost(yes);
-        double odds = estimate.probability(yes);
-        int hits = yes ? estimate.yes : estimate.members - estimate.yes;
-        target.addView(label(side + " · " + percent(odds) + " model win estimate", 16, TEXT));
-        target.addView(graph(new float[]{(float) estimate.lower(yes), (float) estimate.upper(yes), (float) odds},
-                side + " forecast sensitivity from " + percent(estimate.lower(yes)) + " to "
-                        + percent(estimate.upper(yes))), new LinearLayout.LayoutParams(MATCH, dp(26)));
-        target.addView(label(hits + " of " + estimate.members + " runs · ±1°F sensitivity "
-                + percent(estimate.lower(yes)) + " to " + percent(estimate.upper(yes)), 13, MUTED));
-        if (cost == null) {
-            target.addView(label("Executable ask unavailable", 13, MUTED));
-        } else {
-            target.addView(label("Break-even " + percent(cost.doubleValue()) + " · Expected net "
-                    + signedDollars(estimate.expectedValue(yes)) + " per contract", 13, colors[2]));
-            if (cost.compareTo(BigDecimal.ONE) < 0) {
-                target.addView(label("Model chance of profit " + percent(odds)
-                        + (estimate.clearsStress(yes) ? " · Positive across ±1°F scenarios" : ""), 13, MUTED));
-            } else {
-                target.addView(label("No positive payout at this fee-inclusive price", 13, MUTED));
-            }
-        }
-    }
-
-    private static String percent(double value) {
-        return String.format(Locale.US, "%.0f%%", value * 100);
-    }
-
-    private static String signedDollars(double value) {
-        return (value < 0 ? "−" : "+") + dollars(BigDecimal.valueOf(Math.abs(value)));
-    }
-
-    private static BigDecimal spread(JSONObject row) {
-        BigDecimal ask = KalshiClient.price(row, "yes_ask");
-        BigDecimal bid = KalshiClient.price(row, "yes_bid");
-        return ask == null || bid == null || ask.compareTo(bid) < 0 ? null : ask.subtract(bid);
-    }
-
-    private static final class ScanResult {
-        int checked;
-        final List<JSONObject> matches = new ArrayList<>();
-    }
-
-    private ScanResult scanMarkets(BigDecimal ceiling, boolean combos) throws Exception {
-        String position = "";
-        ScanResult result = new ScanResult();
-        for (int page = 0; page < 3; page++) {
-            JSONObject response = client.markets(position, combos, 40);
-            JSONArray rows = response.getJSONArray("markets");
-            for (int index = 0; index < rows.length(); index++) {
-                JSONObject row = rows.optJSONObject(index);
-                if (row == null || row.optString("ticker").isEmpty()) continue;
-                result.checked++;
-                BigDecimal width = spread(row);
-                if (width != null && width.compareTo(ceiling) <= 0) result.matches.add(row);
-            }
-            String next = response.optString("cursor", "");
-            if (next.isEmpty() || next.equals(position)) break;
-            position = next;
-        }
-        result.matches.sort(Comparator.comparing(MarketEdgeActivity::spread));
-        return result;
-    }
-
-    private void showScanResults(int filter) {
-        screen("Scan results");
-        status.setText("Checking live Kalshi prices…");
-        content.addView(button("Change scan filter", this::showScanner));
-        BigDecimal ceiling = BigDecimal.valueOf(new int[]{3, 6, 10}[filter], 2);
-        boolean combos = preferences.getBoolean("combos", false);
-        request(() -> scanMarkets(ceiling, combos), result -> {
-            lastScan = result;
-            lastScanTime = timeNow();
-            renderScan(result, ceiling);
-        }, error -> {
-            status.setText("Scan unavailable");
-            panel("Could not finish the scan", "Check your internet connection and try again.");
-            content.addView(button("Retry scan", () -> showScanResults(filter)));
-        });
-    }
-
-    private void renderScan(ScanResult result, BigDecimal ceiling) {
-            status.setText("Scanned at " + lastScanTime);
-            panel(result.matches.size() + " of " + result.checked + " matched",
-                    "YES spread of " + cents(ceiling) + " or less. Up to six matches, ranked by spread.");
-            if (result.checked > 0) {
-                content.addView(graph(new float[]{0f, (float) result.matches.size() / result.checked},
-                        "Share of markets meeting the spread filter"), new LinearLayout.LayoutParams(MATCH, dp(26)));
-            }
-            if (result.matches.isEmpty()) {
-                panel("Try a broader filter", "Some markets have no executable quote on one or both sides.");
-            } else {
-                panel("Review candidates", "Tap a market to inspect its rules and see a trade scenario. These matches have no independent forecast.");
-                for (int i = 0; i < Math.min(6, result.matches.size()); i++) rowCard(result.matches.get(i), true);
-            }
-    }
-
-    private void returnFromDetail() {
-        if (tab == 1 && parentEvent != null && !header.getText().toString().equals(parentEvent.optString("category", "Market event"))) {
-            showEvent(parentEvent);
-        } else if (tab == 0 && showingResearch && !research.isEmpty()) {
-            showingDetail = false;
-            screen(selectedCity.label + " weather");
-            content.addView(button("Back to scanner", () -> showTab(0)));
-            List<WeatherResearch.Estimate> estimates = new ArrayList<>(research.values());
-            estimates.sort((a, b) -> Double.compare(b.expectedValue(b.bestSideIsYes()),
-                    a.expectedValue(a.bestSideIsYes())));
-            renderWeatherResearch(estimates);
-        } else if (tab == 0 && lastScan != null) {
-            showingDetail = false;
-            screen("Scan results");
-            content.addView(button("Change scan filter", this::showScanner));
-            renderScan(lastScan, BigDecimal.valueOf(new int[]{3, 6, 10}[spreadChoice], 2));
-        } else {
-            showTab(tab);
-        }
-    }
-
-    private void showMarkets() {
-        parentEvent = null;
-        screen("Explore");
-        status.setText("Kalshi events by category");
-        panel("Find an event", "Browse categories, then compare contracts that settle on the same event.");
-        EditText ticker = edit("", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
-        ticker.setHint("Jump to a Kalshi ticker");
-        ticker.setContentDescription("Kalshi ticker");
-        content.addView(ticker);
-        content.addView(button("Find market", () -> {
-            String value = ticker.getText().toString().trim().toUpperCase(Locale.ROOT);
-            if (!value.matches("[A-Z0-9_.-]{1,150}")) {
-                ticker.setError("Enter a valid market ticker");
-                return;
-            }
-            hideKeyboard(ticker);
-            status.setText("Looking up " + value + "…");
-            request(() -> client.market(value), this::showDetail,
-                    error -> status.setText("Market lookup failed. Check the ticker and your connection."));
+    private void showExplore() {
+        LinearLayout content = page(Ui.BG);
+        content.setPadding(0, 0, 0, ui.dp(28));
+        LinearLayout top = ui.column();
+        top.setBackgroundColor(Ui.SURFACE);
+        top.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), 0);
+        LinearLayout brand = ui.row();
+        ImageView logo = new ImageView(this);
+        logo.setImageDrawable(ui.icon("logo"));
+        brand.addView(logo, new LinearLayout.LayoutParams(ui.dp(28), ui.dp(28)));
+        TextView name = ui.headline("MarketEdge", 23);
+        name.setPadding(ui.dp(8), 0, 0, 0);
+        brand.addView(name, ui.weight());
+        brand.addView(ui.roundIcon("ic_refresh", "Reload markets", () -> {
+            events.clear();
+            eventsCursor = "";
+            eventsLoaded = false;
+            show(this::showExplore);
         }));
-        LinearLayout results = stack();
-        content.addView(results);
-        if (!discoveredEvents.isEmpty()) {
-            renderCategories(results);
-            return;
-        }
-        results.addView(label("Loading open events…", 14, MUTED));
-        request(() -> loadEventPages(""), page -> {
-            discoveredEvents.clear();
-            discoveredEvents.addAll(page.events);
-            cursor = page.cursor;
-            renderCategories(results);
-        }, error -> {
-            results.removeAllViews();
-            results.addView(label("The event feed is unavailable.", 14, MUTED));
-            results.addView(button("Retry", this::showMarkets));
+        top.addView(brand, ui.fillWithGap(12));
+
+        LinearLayout search = ui.row();
+        search.setBackground(ui.shape(Ui.SOFT, 23, 0));
+        search.setPadding(ui.dp(14), 0, ui.dp(10), 0);
+        search.addView(ui.plainIcon("ic_search", Ui.MUTED, 18));
+        EditText field = new EditText(this);
+        field.setHint("Search markets, like \"gas prices\"");
+        field.setText(query);
+        field.setSingleLine();
+        field.setBackground(null);
+        field.setTextSize(16);
+        field.setTextColor(Ui.INK);
+        field.setHintTextColor(Ui.MUTED);
+        field.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        field.setContentDescription("Search markets");
+        search.addView(field, ui.weight());
+        top.addView(search, new LinearLayout.LayoutParams(MATCH, ui.dp(46)));
+
+        HorizontalScrollView tabScroll = new HorizontalScrollView(this);
+        tabScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout tabs = ui.row();
+        tabs.setGravity(Gravity.BOTTOM);
+        tabScroll.addView(tabs);
+        top.addView(tabScroll, ui.margins(MATCH, WRAP, 0, 8, 0, 0));
+        content.addView(top, ui.fill());
+        content.addView(ui.divider());
+
+        LinearLayout edges = ui.column();
+        content.addView(edges, ui.margins(MATCH, WRAP, 0, 18, 0, 0));
+        LinearLayout list = ui.column();
+        list.setPadding(ui.dp(20), 0, ui.dp(20), 0);
+        content.addView(list, ui.fill());
+
+        Runnable render = () -> {
+            renderCategoryTabs(tabs, this::refreshExploreList);
+            renderExploreList(list);
+        };
+        exploreListRenderer = () -> renderExploreList(list);
+        exploreTabsRenderer = () -> renderCategoryTabs(tabs, this::refreshExploreList);
+        field.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            public void afterTextChanged(Editable s) {
+                query = s.toString().trim();
+                exploreShown = 15;
+                renderExploreList(list);
+            }
         });
+        field.setOnEditorActionListener((view, action, event) -> {
+            String value = field.getText().toString().trim().toUpperCase(Locale.ROOT);
+            hideKeyboard(field);
+            if (value.matches("[A-Z0-9_.-]{4,150}") && value.contains("-") && countMatches() == 0) {
+                request(() -> client.market(value), market -> open(() -> showMarket(market, null)),
+                        error -> toast("No market with ticker " + value));
+            }
+            return true;
+        });
+
+        renderEdgeCarousel(edges);
+        if (eventsLoaded || !events.isEmpty()) {
+            render.run();
+        } else {
+            list.addView(loadingRow("Loading open markets…"));
+            request(() -> loadEventPages(eventsCursor, 3), page -> {
+                events.addAll(page.events);
+                eventsCursor = page.cursor;
+                eventsLoaded = true;
+                render.run();
+            }, error -> {
+                list.removeAllViews();
+                list.addView(errorCard("Couldn't reach Kalshi", "Check your internet connection and try again.",
+                        () -> show(this::showExplore)));
+            });
+        }
+    }
+
+    private Runnable exploreListRenderer;
+    private Runnable exploreTabsRenderer;
+
+    private void refreshExploreList() {
+        if (exploreTabsRenderer != null) exploreTabsRenderer.run();
+        if (exploreListRenderer != null) exploreListRenderer.run();
     }
 
     private static final class EventPage {
         final List<JSONObject> events = new ArrayList<>();
-        String cursor;
+        String cursor = "";
     }
 
-    private EventPage loadEventPages(String from) throws Exception {
+    private EventPage loadEventPages(String from, int pages) throws Exception {
         EventPage result = new EventPage();
         result.cursor = from;
-        for (int batch = 0; batch < 2; batch++) {
-            JSONObject payload = client.events(result.cursor);
-            JSONArray rows = payload.getJSONArray("events");
-            for (int i = 0; i < rows.length(); i++) {
-                JSONObject event = rows.optJSONObject(i);
+        for (int i = 0; i < pages; i++) {
+            JSONObject payload = client.eventsWithMarkets(result.cursor, 100);
+            JSONArray rows = payload.optJSONArray("events");
+            for (int j = 0; rows != null && j < rows.length(); j++) {
+                JSONObject event = rows.optJSONObject(j);
                 if (event != null && !event.optString("event_ticker").isEmpty()) result.events.add(event);
             }
             String next = payload.optString("cursor", "");
@@ -498,485 +356,1285 @@ public final class MarketEdgeActivity extends Activity {
         return result;
     }
 
-    private void renderCategories(LinearLayout target) {
-        target.removeAllViews();
-        Set<String> categories = new LinkedHashSet<>();
-        categories.add("All");
-        for (JSONObject event : discoveredEvents) {
-            if (!event.optString("category").isEmpty()) categories.add(event.optString("category"));
+    private void renderCategoryTabs(LinearLayout tabs, Runnable changed) {
+        tabs.removeAllViews();
+        Map<String, Integer> counts = new HashMap<>();
+        for (JSONObject event : events) {
+            String name = event.optString("category");
+            if (!name.isEmpty()) counts.put(name, counts.getOrDefault(name, 0) + 1);
         }
-        HorizontalScrollView strip = new HorizontalScrollView(this);
-        strip.setHorizontalScrollBarEnabled(false);
-        LinearLayout chips = new LinearLayout(this);
-        for (String category : categories) {
-            Button chip = button(category, () -> {
-                selectedCategory = category;
-                exploreMore = 0;
-                renderCategories(target);
+        List<String> names = new ArrayList<>(counts.keySet());
+        names.sort((a, b) -> counts.get(b) - counts.get(a));
+        names.add(0, "For you");
+        for (String name : names) {
+            boolean selected = name.equals(category);
+            LinearLayout item = ui.column();
+            item.setGravity(Gravity.CENTER_HORIZONTAL);
+            TextView label = ui.strong(name, 15, selected ? Ui.INK : Ui.MUTED);
+            label.setPadding(0, ui.dp(8), 0, ui.dp(10));
+            item.addView(label);
+            View underline = new View(this);
+            underline.setBackgroundColor(selected ? Ui.INK : Ui.SURFACE);
+            item.addView(underline, new LinearLayout.LayoutParams(MATCH, ui.dp(3)));
+            ui.clickable(item, ui.shape(Ui.SURFACE, 0, 0), () -> {
+                category = name;
+                exploreShown = 15;
+                changed.run();
             });
-            if (category.equals(selectedCategory)) {
-                chip.setTextColor(colors[0]);
-                chip.setBackgroundTintList(ColorStateList.valueOf(colors[2]));
-            }
-            chips.addView(chip);
-        }
-        strip.addView(chips);
-        target.addView(strip);
-        TextView heading = label(selectedCategory.equals("All") ? "Open events" : selectedCategory, 21, TEXT);
-        heading.setPadding(0, dp(10), 0, dp(8));
-        target.addView(heading);
-        int shown = 0, matches = 0;
-        for (JSONObject event : discoveredEvents) {
-            if (!selectedCategory.equals("All") && !selectedCategory.equals(event.optString("category"))) continue;
-            if (++matches <= 8 + exploreMore) {
-                eventCard(target, event);
-                shown++;
-            }
-        }
-        if (shown == 0) target.addView(label("No loaded events in this category.", 14, MUTED));
-        if (matches > shown) {
-            target.addView(button("Show 8 more events", () -> {
-                exploreMore += 8;
-                renderCategories(target);
-            }));
-        }
-        if (!cursor.isEmpty()) {
-            Button more = button("Load more from Kalshi", () -> {});
-            more.setOnClickListener(view -> {
-                more.setEnabled(false);
-                request(() -> loadEventPages(cursor), page -> {
-                    discoveredEvents.addAll(page.events);
-                    cursor = page.cursor;
-                    exploreMore += 8;
-                    renderCategories(target);
-                }, error -> {
-                    more.setEnabled(true);
-                    status.setText("Could not load another event page");
-                });
-            });
-            target.addView(more);
+            tabs.addView(item, ui.margins(WRAP, WRAP, 0, 0, 22, 0));
         }
     }
 
-    private int exploreMore;
+    private int countMatches() {
+        int matches = 0;
+        for (JSONObject event : events) if (matchesExplore(event)) matches++;
+        return matches;
+    }
 
-    private void eventCard(LinearLayout target, JSONObject event) {
-        LinearLayout card = stack();
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(colors[1]);
-        shape.setCornerRadius(dp(18));
-        card.setBackground(shape);
-        card.setPadding(dp(16), dp(14), dp(16), dp(14));
-        card.setFocusable(true);
-        card.setOnClickListener(view -> showEvent(event));
-        TextView badge = label(event.optString("category", "Kalshi event"), 12, colors[2]);
-        badge.setPadding(0, 0, 0, dp(8));
-        card.addView(badge);
-        card.addView(label(event.optString("title"), 19, TEXT));
-        TextView subtitle = label(event.optString("sub_title").isEmpty()
-                ? "Compare contracts" : event.optString("sub_title") + "  ·  Compare contracts", 13, MUTED);
-        subtitle.setPadding(0, dp(8), 0, 0);
-        card.addView(subtitle);
-        LinearLayout.LayoutParams space = new LinearLayout.LayoutParams(MATCH, WRAP);
-        space.bottomMargin = dp(10);
-        target.addView(card, space);
+    private boolean matchesExplore(JSONObject event) {
+        if (!"For you".equals(category) && !category.equals(event.optString("category"))) return false;
+        if (query.isEmpty()) return true;
+        String needle = query.toLowerCase(Locale.ROOT);
+        String haystack = (event.optString("title") + " " + event.optString("sub_title") + " "
+                + event.optString("category") + " " + event.optString("event_ticker")).toLowerCase(Locale.ROOT);
+        if (haystack.contains(needle)) return true;
+        JSONArray markets = event.optJSONArray("markets");
+        for (int i = 0; markets != null && i < markets.length(); i++) {
+            JSONObject market = markets.optJSONObject(i);
+            if (market != null && Scanner.label(market).toLowerCase(Locale.ROOT).contains(needle)) return true;
+        }
+        return false;
+    }
+
+    private static double eventVolume(JSONObject event) {
+        double total = 0;
+        JSONArray markets = event.optJSONArray("markets");
+        for (int i = 0; markets != null && i < markets.length(); i++) {
+            JSONObject market = markets.optJSONObject(i);
+            if (market != null) total += KalshiClient.count(market, "volume_24h") + KalshiClient.count(market, "volume") * 0.05;
+        }
+        return total;
+    }
+
+    private void renderExploreList(LinearLayout list) {
+        list.removeAllViews();
+        List<JSONObject> matches = new ArrayList<>();
+        for (JSONObject event : events) if (matchesExplore(event)) matches.add(event);
+        Map<JSONObject, Double> volume = new HashMap<>();
+        for (JSONObject event : matches) volume.put(event, eventVolume(event));
+        matches.sort((a, b) -> Double.compare(volume.get(b), volume.get(a)));
+        TextView heading = ui.headline(query.isEmpty() ? "Markets" : "Results for \"" + query + "\"", 24);
+        list.addView(heading, ui.fillWithGap(12));
+        if (matches.isEmpty()) {
+            list.addView(ui.text(query.isEmpty() ? "Nothing loaded in this category yet."
+                    : "No loaded markets match. Try another word, load more below, or type a full ticker and press search.",
+                    15, Ui.MUTED), ui.fillWithGap(12));
+        }
+        for (int i = 0; i < Math.min(exploreShown, matches.size()); i++) {
+            list.addView(eventCard(matches.get(i)), ui.fillWithGap(12));
+        }
+        if (matches.size() > exploreShown) {
+            list.addView(ui.outlineButton("Show more", Ui.INK, 0xFFDCDFE5, () -> {
+                exploreShown += 15;
+                renderExploreList(list);
+            }), ui.fillWithGap(10));
+        }
+        if (!eventsCursor.isEmpty()) {
+            TextView more = ui.outlineButton("Load more from Kalshi", Ui.ACCENT, Ui.ACCENT_SOFT, () -> {});
+            more.setOnClickListener(view -> {
+                more.setEnabled(false);
+                more.setText("Loading…");
+                request(() -> loadEventPages(eventsCursor, 3), page -> {
+                    events.addAll(page.events);
+                    eventsCursor = page.cursor;
+                    refreshExploreList();
+                }, error -> {
+                    more.setEnabled(true);
+                    more.setText("Load more from Kalshi");
+                    toast("Couldn't load more. Check your connection.");
+                });
+            });
+            list.addView(more, ui.fill());
+        }
+    }
+
+    private View eventCard(JSONObject event) {
+        LinearLayout card = ui.clickableCard(() -> open(() -> showEvent(event)));
+        List<JSONObject> markets = activeMarkets(event);
+        LinearLayout meta = ui.row();
+        TextView context = ui.text(event.optString("category", "Market") + (markets.isEmpty() ? ""
+                : " · " + Scanner.until(Scanner.closes(markets.get(0)))), 13, Ui.MUTED);
+        context.setSingleLine();
+        context.setEllipsize(TextUtils.TruncateAt.END);
+        meta.addView(context, ui.weight());
+        String edge = edgeBadgeFor(event);
+        if (edge != null) meta.addView(ui.badge(edge, Ui.ACCENT, Ui.ACCENT_SOFT));
+        card.addView(meta, ui.fillWithGap(6));
+        card.addView(ui.headline(event.optString("title"), 19), ui.fillWithGap(6));
+        if (markets.size() == 1) {
+            JSONObject market = markets.get(0);
+            double yes = chance(market);
+            LinearLayout row = ui.row();
+            LinearLayout left = ui.column();
+            left.addView(ui.text(Scanner.label(market), 15, Ui.INK));
+            left.addView(ui.shareBar(yes, Ui.YES));
+            row.addView(left, ui.weight());
+            row.addView(ui.pill(pct(yes), true));
+            row.addView(ui.pill(pct(1 - yes), false));
+            card.addView(row, ui.margins(MATCH, WRAP, 0, 4, 0, 0));
+        } else {
+            markets.sort((a, b) -> Double.compare(chance(b), chance(a)));
+            for (int i = 0; i < Math.min(2, markets.size()); i++) {
+                JSONObject market = markets.get(i);
+                double yes = chance(market);
+                LinearLayout row = ui.row();
+                LinearLayout left = ui.column();
+                TextView label = ui.text(Scanner.label(market), 15, Ui.INK);
+                label.setSingleLine();
+                label.setEllipsize(TextUtils.TruncateAt.END);
+                left.addView(label);
+                left.addView(ui.shareBar(yes, Ui.YES));
+                row.addView(left, ui.weight());
+                row.addView(ui.pill(pct(yes), true));
+                card.addView(row, ui.margins(MATCH, WRAP, 0, 6, 0, 0));
+            }
+        }
+        double vol = 0;
+        for (JSONObject market : markets) vol += KalshiClient.count(market, "volume");
+        String footer = compact(vol) + " traded" + (markets.size() > 2 ? " · " + markets.size() + " outcomes" : "");
+        card.addView(ui.text(footer, 13, Ui.MUTED), ui.margins(MATCH, WRAP, 0, 10, 0, 0));
+        return card;
+    }
+
+    private String edgeBadgeFor(JSONObject event) {
+        if (lastScan == null) return null;
+        String ticker = event.optString("event_ticker");
+        for (Scanner.Opportunity o : lastScan.opportunities) {
+            if (o.kind == Scanner.Kind.MOVER || o.kind == Scanner.Kind.NEAR_SURE) continue;
+            String other = o.event != null ? o.event.optString("event_ticker")
+                    : o.market != null ? o.market.optString("event_ticker") : "";
+            if (ticker.equals(other)) return o.badge;
+        }
+        return null;
+    }
+
+    private void renderEdgeCarousel(LinearLayout target) {
+        target.removeAllViews();
+        LinearLayout heading = ui.row();
+        heading.setPadding(ui.dp(20), 0, ui.dp(20), 0);
+        heading.addView(ui.headline("Best edges right now", 24), ui.weight());
+        TextView all = ui.strong("See all", 14, Ui.ACCENT);
+        all.setPadding(ui.dp(8), ui.dp(8), 0, ui.dp(8));
+        all.setOnClickListener(v -> showTab(1));
+        heading.addView(all);
+        target.addView(heading, ui.fillWithGap(12));
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        scroll.setClipToPadding(false);
+        scroll.setPadding(ui.dp(20), 0, ui.dp(8), ui.dp(6));
+        LinearLayout strip = ui.row();
+        strip.setGravity(Gravity.TOP);
+        scroll.addView(strip);
+        List<Scanner.Opportunity> picks = new ArrayList<>();
+        if (lastScan != null) {
+            for (Scanner.Opportunity o : lastScan.opportunities) {
+                if (o.kind != Scanner.Kind.MOVER && picks.size() < 6) picks.add(o);
+            }
+        }
+        if (picks.isEmpty()) {
+            LinearLayout card = ui.card();
+            card.addView(ui.headline(scanning ? "Scanning…" : "Find ways to make money", 20), ui.fillWithGap(6));
+            card.addView(ui.text(scanning ? scanStatus : "Scan every open Kalshi market for locked-in profits, "
+                    + "near-sure plays, model edges and big movers.", 14, Ui.MUTED), ui.fillWithGap(12));
+            if (!scanning) card.addView(ui.primaryButton("Scan all markets", Ui.ACCENT, () -> {
+                startScan();
+                showTab(1);
+            }), ui.fill());
+            strip.addView(card, new LinearLayout.LayoutParams(ui.dp(310), WRAP));
+        } else {
+            for (Scanner.Opportunity o : picks) {
+                strip.addView(edgeCard(o, true), ui.margins(ui.dp(300), WRAP, 0, 0, 12, 0));
+            }
+        }
+        target.addView(scroll, ui.fillWithGap(18));
+    }
+
+    // ---------------------------------------------------------------- event
+
+    private List<JSONObject> activeMarkets(JSONObject event) {
+        List<JSONObject> list = new ArrayList<>();
+        JSONArray markets = event.optJSONArray("markets");
+        for (int i = 0; markets != null && i < markets.length(); i++) {
+            JSONObject market = markets.optJSONObject(i);
+            if (market != null && Scanner.tradable(market)) list.add(market);
+        }
+        return list;
     }
 
     private void showEvent(JSONObject event) {
-        parentEvent = event;
-        showingDetail = true;
-        screen(event.optString("category", "Market event"));
-        status.setText("Loading event contracts…");
-        content.addView(button("Back to categories", () -> showTab(1)));
-        panel(event.optString("title"), event.optString("sub_title"));
-        request(() -> client.event(event.optString("event_ticker")), loaded -> {
-            JSONArray outcomes = loaded.optJSONArray("markets");
-            status.setText("Event quotes checked " + timeNow());
-            if (outcomes == null || outcomes.length() == 0) {
-                panel("No contracts available", "Try another event.");
+        LinearLayout content = page(Ui.SURFACE);
+        backBar(content, null);
+        content.addView(ui.text(event.optString("category", "Event"), 13, Ui.MUTED), ui.fillWithGap(6));
+        content.addView(ui.headline(event.optString("title"), 28), ui.fillWithGap(6));
+        if (!event.optString("sub_title").isEmpty()) {
+            content.addView(ui.text(event.optString("sub_title"), 15, Ui.MUTED), ui.fillWithGap(6));
+        }
+        LinearLayout insight = ui.column();
+        content.addView(insight, ui.fill());
+        LinearLayout list = ui.column();
+        content.addView(list, ui.fill());
+        renderEventMarkets(event, insight, list);
+        request(() -> client.event(event.optString("event_ticker")), fresh -> {
+            for (Iterator<String> keys = fresh.keys(); keys.hasNext(); ) {
+                String key = keys.next();
+                if (!event.has(key) || "markets".equals(key)) {
+                    try { event.put(key, fresh.get(key)); } catch (Exception ignored) { /* keep old */ }
+                }
+            }
+            renderEventMarkets(event, insight, list);
+        }, error -> { /* the cached copy is still shown */ });
+    }
+
+    private void renderEventMarkets(JSONObject event, LinearLayout insight, LinearLayout list) {
+        insight.removeAllViews();
+        list.removeAllViews();
+        List<JSONObject> markets = activeMarkets(event);
+        markets.sort((a, b) -> Double.compare(chance(b), chance(a)));
+        if (markets.size() > 1 && event.optBoolean("mutually_exclusive")) {
+            double sum = 0;
+            for (JSONObject market : markets) {
+                BigDecimal ask = KalshiClient.price(market, "yes_ask");
+                if (ask != null) sum += ask.doubleValue();
+            }
+            LinearLayout box = ui.column();
+            box.setBackground(ui.shape(sum < 0.99 ? Ui.GOLD_SOFT : Ui.SOFT, 16, 0));
+            box.setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12));
+            box.addView(ui.strong("All YES prices add up to " + Math.round(sum * 100) + "%", 15, Ui.INK));
+            box.addView(ui.text(sum < 0.99 ? "Under 100%: buying every YES could lock in a profit if one outcome must happen. Check Edges."
+                    : "Only one can win, so anything over 100% is the market's built-in margin.", 14, Ui.MUTED));
+            insight.addView(box, ui.margins(MATCH, WRAP, 0, 10, 0, 4));
+        }
+        list.addView(ui.headline("Markets", 24), ui.margins(MATCH, WRAP, 0, 16, 0, 4));
+        if (markets.isEmpty()) {
+            list.addView(ui.text("No open contracts in this event right now.", 15, Ui.MUTED));
+            return;
+        }
+        LinearLayout rows = ui.column();
+        list.addView(rows, ui.fill());
+        int[] shown = {0};
+        Runnable more = new Runnable() {
+            public void run() {
+                int end = Math.min(shown[0] + 10, markets.size());
+                for (int i = shown[0]; i < end; i++) rows.addView(marketRow(event, markets.get(i)), ui.fill());
+                shown[0] = end;
+                if (end < markets.size()) {
+                    TextView button = ui.outlineButton("Show " + (markets.size() - end) + " more", Ui.INK, 0xFFDCDFE5, () -> {});
+                    Runnable self = this;
+                    button.setOnClickListener(v -> {
+                        rows.removeView(button);
+                        self.run();
+                    });
+                    rows.addView(button, ui.margins(MATCH, WRAP, 0, 10, 0, 0));
+                }
+            }
+        };
+        more.run();
+    }
+
+    private View marketRow(JSONObject event, JSONObject market) {
+        LinearLayout wrap = ui.column();
+        LinearLayout row = ui.row();
+        row.setPadding(0, ui.dp(12), 0, ui.dp(12));
+        LinearLayout left = ui.column();
+        LinearLayout labelRow = ui.row();
+        TextView label = ui.text(Scanner.label(market), 16, Ui.INK);
+        label.setMaxLines(2);
+        label.setEllipsize(TextUtils.TruncateAt.END);
+        labelRow.addView(label, new LinearLayout.LayoutParams(0, WRAP, 1));
+        Double model = modelChance(market);
+        if (model != null) {
+            TextView badge = ui.badge("Model " + pct(model), Ui.ACCENT, Ui.ACCENT_SOFT);
+            labelRow.addView(badge, ui.margins(WRAP, WRAP, 6, 0, 0, 0));
+        }
+        left.addView(labelRow, ui.fill());
+        left.addView(ui.shareBar(chance(market), Ui.YES));
+        row.addView(left, ui.weight());
+        BigDecimal yes = KalshiClient.price(market, "yes_ask");
+        BigDecimal no = KalshiClient.price(market, "no_ask");
+        row.addView(ui.pill(yes == null ? "—" : pct(yes.doubleValue()), true));
+        row.addView(ui.pill(no == null ? "—" : pct(no.doubleValue()), false));
+        ui.clickable(row, ui.shape(Ui.SURFACE, 0, 0), () -> open(() -> showMarket(market, event)));
+        wrap.addView(row, ui.fill());
+        wrap.addView(ui.divider());
+        return wrap;
+    }
+
+    // ---------------------------------------------------------------- market
+
+    private Double modelChance(JSONObject market) {
+        String ticker = market.optString("ticker");
+        WeatherResearch.Estimate estimate = weather.get(ticker);
+        if (estimate != null) return estimate.probability(true);
+        ClaudeResearch.Result research = research(ticker);
+        return research == null ? null : research.probabilityYes;
+    }
+
+    private ClaudeResearch.Result research(String ticker) {
+        if (aiCache.containsKey(ticker)) return aiCache.get(ticker);
+        String stored = preferences.getString("ai." + ticker, null);
+        ClaudeResearch.Result result = null;
+        if (stored != null) {
+            try { result = ClaudeResearch.Result.fromJson(new JSONObject(stored)); } catch (Exception ignored) { /* drop */ }
+        }
+        aiCache.put(ticker, result);
+        return result;
+    }
+
+    private void saveResearch(String ticker, ClaudeResearch.Result result) {
+        aiCache.put(ticker, result);
+        try { preferences.edit().putString("ai." + ticker, result.toJson().toString()).apply(); } catch (Exception ignored) { /* memory only */ }
+    }
+
+    private void showMarket(JSONObject market, JSONObject event) {
+        String ticker = market.optString("ticker");
+        LinearLayout content = page(Ui.SURFACE);
+        ImageView star = ui.roundIcon(watched(ticker) ? "ic_star_filled" : "ic_star", "Watch", () -> {});
+        star.setOnClickListener(v -> {
+            toggleWatch(market);
+            star.setImageDrawable(ui.icon(watched(ticker) ? "ic_star_filled" : "ic_star"));
+            toast(watched(ticker) ? "Added to your watchlist" : "Removed from your watchlist");
+        });
+        backBar(content, star);
+        LinearLayout holder = ui.column();
+        content.addView(holder, ui.fill());
+        renderMarket(holder, market, event, null);
+        request(() -> {
+            JSONObject fresh = client.market(ticker);
+            JSONObject book = null;
+            try { book = client.book(ticker); } catch (Exception ignored) { /* calculator falls back to asks */ }
+            if (!weather.containsKey(ticker) && WeatherResearch.cityFor(fresh) != null) {
+                try {
+                    WeatherResearch.Estimate estimate = WeatherResearch.fetchEstimate(fresh);
+                    if (estimate != null) weather.put(ticker, estimate);
+                } catch (Exception ignored) { /* model optional */ }
+            }
+            return new Object[]{fresh, book};
+        }, loaded -> {
+            JSONObject fresh = (JSONObject) loaded[0];
+            if (watched(ticker)) saveWatch(fresh);
+            renderMarket(holder, fresh, event, (JSONObject) loaded[1]);
+        }, error -> toast("Couldn't refresh prices. Showing the last ones we had."));
+    }
+
+    private void renderMarket(LinearLayout holder, JSONObject market, JSONObject event, JSONObject book) {
+        holder.removeAllViews();
+        String ticker = market.optString("ticker");
+        String eventTitle = event != null ? event.optString("title") : "";
+        if (!eventTitle.isEmpty() && !eventTitle.equals(market.optString("title"))) {
+            holder.addView(ui.text(eventTitle, 13, Ui.MUTED), ui.fillWithGap(4));
+        }
+        String question = Scanner.label(market);
+        if (question.equals(eventTitle) || question.isEmpty()) question = market.optString("title");
+        holder.addView(ui.headline(question, 28), ui.fillWithGap(4));
+        holder.addView(ui.text(Scanner.until(Scanner.closes(market)) + (Scanner.tradable(market) ? "" : " · not trading"),
+                14, Ui.MUTED), ui.fillWithGap(14));
+
+        double marketChance = chance(market);
+        WeatherResearch.Estimate estimate = weather.get(ticker);
+        ClaudeResearch.Result research = research(ticker);
+        Double model = estimate != null ? Double.valueOf(estimate.probability(true))
+                : research != null ? Double.valueOf(research.probabilityYes) : null;
+
+        LinearLayout boxes = ui.row();
+        boxes.addView(numberBox("Market says", pct(marketChance), false), ui.weight());
+        View gap = new View(this);
+        boxes.addView(gap, new LinearLayout.LayoutParams(ui.dp(10), 1));
+        boxes.addView(numberBox(estimate != null ? "Our weather model" : research != null ? "AI estimate" : "Our model",
+                model == null ? "—" : pct(model), true), ui.weight());
+        holder.addView(boxes, ui.fillWithGap(14));
+
+        holder.addView(verdictCard(market, estimate, research), ui.fillWithGap(14));
+
+        BigDecimal yesAsk = KalshiClient.price(market, "yes_ask");
+        BigDecimal noAsk = KalshiClient.price(market, "no_ask");
+        LinearLayout buttons = ui.row();
+        LinearLayout planner = ui.column();
+        boolean[] side = {true};
+        Runnable[] replan = {() -> {}};
+        TextView yes = ui.primaryButton("Yes · " + (yesAsk == null ? "—" : cents(yesAsk.doubleValue())), Ui.YES, () -> {});
+        TextView no = ui.outlineButton("No · " + (noAsk == null ? "—" : cents(noAsk.doubleValue())), Ui.NO, Ui.NO_LINE, () -> {});
+        buttons.addView(yes, ui.weight());
+        View between = new View(this);
+        buttons.addView(between, new LinearLayout.LayoutParams(ui.dp(10), 1));
+        buttons.addView(no, ui.weight());
+        holder.addView(buttons, ui.fillWithGap(6));
+        holder.addView(ui.text("Tap a side to plan a trade. You buy in the Kalshi app; MarketEdge never trades.",
+                12.5f, Ui.MUTED), ui.fillWithGap(10));
+
+        LinearLayout plan = holder;
+        View planSection = ui.disclosure("Plan a trade", money(cash().doubleValue()) + " cash", planner, false);
+        yes.setOnClickListener(v -> { side[0] = true; replan[0].run(); openSection(planSection); });
+        no.setOnClickListener(v -> { side[0] = false; replan[0].run(); openSection(planSection); });
+        plan.addView(planSection, ui.fill());
+        buildPlanner(planner, market, book, model, side, replan);
+
+        EconData.Topic topic = EconData.topicFor(market, event);
+        if (topic != null) {
+            LinearLayout data = ui.column();
+            holder.addView(ui.disclosure("Latest data", topic.name, data, false), ui.fill());
+            econSection(data, topic);
+        }
+        if (research != null) {
+            LinearLayout ai = ui.column();
+            aiDetails(ai, research);
+            holder.addView(ui.disclosure("What the AI found", ago(research.at), ai, false), ui.fill());
+        }
+        LinearLayout rules = ui.column();
+        rules.addView(ui.text(market.optString("rules_primary", "Rules unavailable"), 15, Ui.INK), ui.fillWithGap(8));
+        if (!market.optString("rules_secondary").isEmpty()) {
+            rules.addView(ui.text(market.optString("rules_secondary"), 14, Ui.MUTED), ui.fillWithGap(8));
+        }
+        holder.addView(ui.disclosure("How it settles", "", rules, false), ui.fill());
+        LinearLayout details = ui.column();
+        details.addView(ui.text("Ticker " + ticker + "\nTraded " + compact(KalshiClient.count(market, "volume"))
+                + " contracts · " + compact(KalshiClient.count(market, "volume_24h")) + " today"
+                + "\nOpen interest " + compact(KalshiClient.count(market, "open_interest"))
+                + "\nYES bid/ask " + priceText(market, "yes_bid") + " / " + priceText(market, "yes_ask")
+                + "\nCloses " + localTime(market.optString("close_time")), 14, Ui.MUTED), ui.fillWithGap(10));
+        holder.addView(ui.disclosure("Details", "", details, false), ui.fill());
+        holder.addView(ui.divider());
+    }
+
+    private void openSection(View section) {
+        LinearLayout wrapper = (LinearLayout) section;
+        View bodyView = wrapper.getChildAt(2);
+        if (bodyView.getVisibility() != View.VISIBLE) wrapper.getChildAt(1).performClick();
+        section.post(() -> section.getParent().requestChildFocus(section, section));
+    }
+
+    private View numberBox(String label, String value, boolean accent) {
+        LinearLayout box = ui.column();
+        box.setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12));
+        box.setBackground(accent ? ui.shape(Ui.ACCENT_SOFT, 16, 0) : ui.shape(Ui.SURFACE, 16, Ui.LINE));
+        box.addView(ui.strong(label, 13, accent ? Ui.ACCENT : Ui.MUTED));
+        box.addView(ui.big(value, 34, accent ? Ui.ACCENT : Ui.INK));
+        return box;
+    }
+
+    private View verdictCard(JSONObject market, WeatherResearch.Estimate estimate, ClaudeResearch.Result research) {
+        LinearLayout card = ui.column();
+        card.setBackground(ui.shape(Ui.INK, 18, 0));
+        card.setPadding(ui.dp(18), ui.dp(16), ui.dp(18), ui.dp(16));
+        String title;
+        String side = null;
+        String detail;
+        if (estimate != null) {
+            boolean yes = estimate.bestSideIsYes();
+            if (!estimate.clearsStress(yes) && estimate.clearsStress(!yes)) yes = !yes;
+            double ev = estimate.expectedValue(yes);
+            if (estimate.clearsStress(yes)) {
+                title = "Lean " + (yes ? "YES" : "NO");
+                side = "+" + cents(ev) + " / contract";
+                int hits = yes ? estimate.yes : estimate.members - estimate.yes;
+                detail = hits + " of " + estimate.members + " forecast runs back " + (yes ? "YES" : "NO")
+                        + ". The edge still holds if the day runs 1°F warmer or colder than forecast.";
+            } else if (ev > 0) {
+                title = "Close call";
+                detail = (yes ? "YES" : "NO") + " looks slightly cheap, but a 1°F forecast miss wipes out the edge. Pass unless you're feeling lucky.";
+            } else {
+                title = "Pass";
+                detail = "Our weather model agrees with the price, so there's no edge after fees.";
+            }
+        } else if (research != null) {
+            Scanner.Opportunity pick = Scanner.fromResearch(market, research);
+            if (pick != null) {
+                title = "Lean " + (pick.yes ? "YES" : "NO");
+                side = "+" + cents(pick.profitPerContract) + " / contract";
+            } else {
+                title = "Pass";
+            }
+            detail = research.summary + "\n\nAI confidence: " + research.confidence + ".";
+        } else {
+            title = "No call yet";
+            detail = WeatherResearch.cityFor(market) != null ? "Loading the weather model…"
+                    : "Our built-in model covers daily-high weather markets. For this one, ask the AI to research the news and give its odds.";
+        }
+        LinearLayout top = ui.row();
+        top.addView(ui.big(title, 26, Ui.SURFACE), ui.weight());
+        if (side != null) top.addView(ui.strong(side, 14, 0xFF9FB0FF));
+        card.addView(top, ui.fillWithGap(6));
+        card.addView(ui.text(detail, 15, 0xFFD6D9E0), ui.fill());
+        if (estimate == null && Scanner.tradable(market)) {
+            boolean hasKey = vault.has(Vault.ANTHROPIC);
+            TextView ask = ui.primaryButton(hasKey ? (research == null ? "Ask AI to research (≈10–30¢)" : "Research again")
+                    : "Add an Anthropic key to use AI", Ui.ACCENT, () -> {});
+            ask.setOnClickListener(v -> {
+                if (!hasKey) {
+                    showTab(3);
+                    return;
+                }
+                ask.setEnabled(false);
+                ask.setText("Researching… this takes about a minute");
+                String key = vault.get(Vault.ANTHROPIC);
+                String model = preferences.getString("ai.model", ClaudeResearch.OPUS);
+                request(() -> ClaudeResearch.research(key, model, market), result -> {
+                    saveResearch(market.optString("ticker"), result);
+                    addAiOpportunity(market, result);
+                    toast("Done. That lookup cost about " + cents(result.costDollars) + ".");
+                    if (current != null) show(current);
+                }, error -> {
+                    ask.setEnabled(true);
+                    ask.setText("Try again");
+                    toast(ClaudeResearch.friendlyError(error));
+                });
+            });
+            card.addView(ask, ui.margins(MATCH, WRAP, 0, 14, 0, 0));
+        }
+        return card;
+    }
+
+    private void aiDetails(LinearLayout target, ClaudeResearch.Result research) {
+        for (String point : research.keyPoints) target.addView(ui.text("•  " + point, 15, Ui.INK), ui.fillWithGap(6));
+        for (String source : research.sources) {
+            TextView link = ui.text(Uri.parse(source).getHost() == null ? source : Uri.parse(source).getHost(), 14, Ui.ACCENT);
+            link.setPadding(0, ui.dp(6), 0, ui.dp(6));
+            link.setOnClickListener(v -> {
+                try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(source))); } catch (Exception ignored) { /* no browser */ }
+            });
+            target.addView(link);
+        }
+        target.addView(ui.text("Estimated by " + research.model + " · cost about " + cents(research.costDollars)
+                + ". AI can be wrong: check the sources.", 12.5f, Ui.MUTED), ui.fillWithGap(10));
+    }
+
+    private void addAiOpportunity(JSONObject market, ClaudeResearch.Result result) {
+        if (lastScan == null) return;
+        String ticker = market.optString("ticker");
+        lastScan.opportunities.removeIf(o -> o.kind == Scanner.Kind.AI && o.market != null
+                && ticker.equals(o.market.optString("ticker")));
+        Scanner.Opportunity pick = Scanner.fromResearch(market, result);
+        if (pick != null) {
+            List<Scanner.Opportunity> all = new ArrayList<>(lastScan.opportunities);
+            all.add(pick);
+            lastScan.opportunities.clear();
+            lastScan.opportunities.addAll(Scanner.rank(all));
+        }
+    }
+
+    private void buildPlanner(LinearLayout target, JSONObject market, JSONObject book, Double modelYes,
+                              boolean[] side, Runnable[] replan) {
+        LinearLayout sides = ui.row();
+        target.addView(sides, ui.fillWithGap(10));
+        EditText quantity = new EditText(this);
+        quantity.setInputType(InputType.TYPE_CLASS_NUMBER);
+        quantity.setText("10");
+        quantity.setTextSize(16);
+        quantity.setSingleLine();
+        quantity.setContentDescription("Number of contracts");
+        LinearLayout qtyRow = ui.row();
+        qtyRow.addView(ui.text("Contracts", 15, Ui.INK), ui.weight());
+        qtyRow.addView(quantity, new LinearLayout.LayoutParams(ui.dp(110), WRAP));
+        target.addView(qtyRow, ui.fill());
+        SeekBar slider = new SeekBar(this);
+        slider.setContentDescription("Contracts within your planning cash");
+        target.addView(slider, ui.fillWithGap(8));
+        TextView result = ui.text("", 15, Ui.INK);
+        result.setLineSpacing(ui.dp(5), 1f);
+        target.addView(result, ui.fillWithGap(12));
+
+        Runnable compute = () -> {
+            int qty;
+            try { qty = Integer.parseInt(quantity.getText().toString()); } catch (NumberFormatException e) { qty = 0; }
+            List<KalshiClient.Level> offers = offers(market, book, side[0]);
+            KalshiClient.Quote quote = KalshiClient.estimate(offers, qty);
+            if (quote == null) {
+                result.setText(offers.isEmpty() ? "No one is selling this side right now."
+                        : "Not enough contracts for sale at visible prices. Try fewer.");
                 return;
             }
-            panel("Compare contracts", "The prices below are the latest asks. Open a contract for an odds and price comparison.");
-            renderOutcomes(outcomes, 0);
+            double cost = quote.cost.doubleValue();
+            double win = qty - cost;
+            double breakeven = cost / qty;
+            StringBuilder text = new StringBuilder();
+            text.append("Cost with fees  ").append(money(cost)).append("  (fees ").append(money(quote.fees.doubleValue())).append(")")
+                    .append("\nIf ").append(side[0] ? "YES" : "NO").append(" wins  +").append(money(win))
+                    .append("\nIf it loses  −").append(money(cost))
+                    .append("\nNeeds to win more than ").append(pct(breakeven)).append(" of the time to pay off");
+            if (modelYes != null) {
+                double p = side[0] ? modelYes : 1 - modelYes;
+                text.append("\nModel's expected profit  ").append(signed(p * qty - cost));
+            }
+            if (cost > cash().doubleValue()) text.append("\nThat's more than your planning cash of ").append(money(cash().doubleValue())).append('.');
+            result.setText(text);
+        };
+        Runnable refreshSlider = () -> {
+            int max = KalshiClient.affordable(offers(market, book, side[0]), cash());
+            slider.setMax(Math.max(1, max));
+            try { slider.setProgress(Integer.parseInt(quantity.getText().toString())); } catch (NumberFormatException e) { slider.setProgress(0); }
+        };
+        replan[0] = () -> {
+            sides.removeAllViews();
+            sides.addView(ui.chip("Buy YES", side[0], () -> { side[0] = true; replan[0].run(); }));
+            sides.addView(ui.chip("Buy NO", !side[0], () -> { side[0] = false; replan[0].run(); }));
+            refreshSlider.run();
+            compute.run();
+        };
+        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                if (fromUser) {
+                    quantity.setText(String.valueOf(Math.max(1, progress)));
+                    compute.run();
+                }
+            }
+            public void onStartTrackingTouch(SeekBar bar) {}
+            public void onStopTrackingTouch(SeekBar bar) {}
+        });
+        quantity.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            public void afterTextChanged(Editable s) { compute.run(); }
+        });
+        if (book == null) {
+            target.addView(ui.text("Order book not loaded, so this uses the best listed price only.", 12.5f, Ui.MUTED), ui.fillWithGap(8));
+        }
+        replan[0].run();
+    }
+
+    private static List<KalshiClient.Level> offers(JSONObject market, JSONObject book, boolean yes) {
+        List<KalshiClient.Level> offers = book == null ? new ArrayList<>() : KalshiClient.offers(book, yes);
+        if (offers.isEmpty()) {
+            BigDecimal ask = KalshiClient.price(market, yes ? "yes_ask" : "no_ask");
+            if (ask != null) offers.add(new KalshiClient.Level(ask, 10000));
+        }
+        return offers;
+    }
+
+    private void econSection(LinearLayout target, EconData.Topic topic) {
+        if (!vault.has(Vault.FRED) && !vault.has(Vault.EIA) && !vault.has(Vault.BLS)) {
+            target.addView(ui.text("Add a FRED, EIA or BLS key in Settings to see the official numbers behind this market.", 15, Ui.MUTED), ui.fillWithGap(10));
+            return;
+        }
+        target.addView(loadingRow("Loading " + topic.name.toLowerCase(Locale.ROOT) + "…"));
+        request(() -> EconData.fetch(topic, vault), series -> {
+            target.removeAllViews();
+            int last = series.values.size() - 1;
+            target.addView(ui.big(series.format(series.values.get(last)), 32, Ui.INK));
+            target.addView(ui.text("Latest (" + series.dates.get(last) + ") · " + series.source, 13, Ui.MUTED), ui.fillWithGap(10));
+            target.addView(miniBars(series), new LinearLayout.LayoutParams(MATCH, ui.dp(70)));
+            target.addView(ui.text(series.dates.get(0) + " → " + series.dates.get(last), 12.5f, Ui.MUTED), ui.fillWithGap(12));
         }, error -> {
-            panel("Could not open event", "Kalshi did not return the event outcomes.");
-            content.addView(button("Retry", () -> showEvent(event)));
+            target.removeAllViews();
+            target.addView(ui.text(error instanceof Http.Failure ? "The data source turned down the request. Check the key in Settings."
+                    : String.valueOf(error.getMessage()), 15, Ui.MUTED), ui.fillWithGap(10));
         });
     }
 
-    private void renderOutcomes(JSONArray outcomes, int start) {
-        int end = Math.min(start + 8, outcomes.length());
-        for (int i = start; i < end; i++) {
-            JSONObject row = outcomes.optJSONObject(i);
-            if (row != null) rowCard(row, false);
+    private View miniBars(EconData.Series series) {
+        LinearLayout bars = ui.row();
+        bars.setGravity(Gravity.BOTTOM);
+        double min = Double.MAX_VALUE, max = -Double.MAX_VALUE;
+        for (double v : series.values) { min = Math.min(min, v); max = Math.max(max, v); }
+        boolean signed = series.topic.change;
+        double low = signed ? Math.min(0, min) : min - (max - min) * 0.3 - 1e-9;
+        double span = Math.max(1e-9, max - low);
+        for (int i = 0; i < series.values.size(); i++) {
+            double v = series.values.get(i);
+            View bar = new View(this);
+            bar.setBackground(ui.shape(i == series.values.size() - 1 ? Ui.ACCENT : 0xFFC9D0FF, 3, 0));
+            int height = (int) Math.max(ui.dp(3), ui.dp(66) * (Math.abs(v - low) / span));
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, height, 1);
+            params.setMargins(ui.dp(2), 0, ui.dp(2), 0);
+            bars.addView(bar, params);
         }
-        if (end < outcomes.length()) {
-            Button more = button("Show more contracts", () -> {});
-            more.setOnClickListener(view -> {
-                content.removeView(more);
-                renderOutcomes(outcomes, end);
-            });
-            content.addView(more);
-        }
+        bars.setContentDescription(series.topic.name + " recent values");
+        return bars;
     }
 
-    private View graph(float[] marks, String description) {
-        View chart = new View(this) {
-            private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    // ---------------------------------------------------------------- edges (scanner)
 
-            @Override protected void onDraw(Canvas canvas) {
-                super.onDraw(canvas);
-                float width = getWidth();
-                float middle = getHeight() / 2f;
-                float pad = dp(5);
-                float span = Math.max(0, width - 2 * pad);
-                paint.setColor(MUTED);
-                paint.setAlpha(65);
-                canvas.drawRoundRect(pad, middle - dp(3), width - pad, middle + dp(3), dp(3), dp(3), paint);
-                paint.setColor(colors[2]);
-                paint.setStrokeWidth(dp(4));
-                if (marks.length > 1) {
-                    canvas.drawLine(pad + span * marks[0], middle, pad + span * marks[1], middle, paint);
-                }
-                for (float mark : marks) canvas.drawCircle(pad + span * mark, middle, dp(4), paint);
+    private void startScan() {
+        if (scanning) return;
+        scanning = true;
+        scanStatus = "Starting…";
+        Scanner.Settings settings = new Scanner.Settings();
+        settings.maxDays = preferences.getInt("scan.days", 14);
+        settings.includeWeather = preferences.getBoolean("scan.weather", true);
+        background.submit(() -> {
+            try {
+                Scanner.Result result = Scanner.scan(client, settings, message -> main.post(() -> {
+                    scanStatus = message;
+                    if (scanListener != null) scanListener.run();
+                }));
+                main.post(() -> {
+                    weather.putAll(result.weather);
+                    for (JSONObject market : researchedMarkets(result)) {
+                        Scanner.Opportunity pick = Scanner.fromResearch(market, research(market.optString("ticker")));
+                        if (pick != null) result.opportunities.add(pick);
+                    }
+                    List<Scanner.Opportunity> ranked = Scanner.rank(result.opportunities);
+                    result.opportunities.clear();
+                    result.opportunities.addAll(ranked);
+                    lastScan = result;
+                    events.clear();
+                    events.addAll(result.events);
+                    eventsCursor = "";
+                    eventsLoaded = true;
+                    scanning = false;
+                    if (scanListener != null) scanListener.run();
+                });
+            } catch (Exception error) {
+                main.post(() -> {
+                    scanning = false;
+                    scanStatus = "The scan failed: " + (error instanceof Http.Failure
+                            ? "Kalshi returned HTTP " + ((Http.Failure) error).status : "check your connection") + ".";
+                    if (scanListener != null) scanListener.run();
+                });
             }
-        };
-        chart.setContentDescription(description);
-        chart.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-        return chart;
+        });
     }
 
-    private void rowCard(JSONObject row, boolean scanner) {
-        LinearLayout card = stack();
-        GradientDrawable tile = new GradientDrawable();
-        tile.setColor(colors[1]);
-        tile.setCornerRadius(dp(14));
-        card.setBackground(tile);
-        card.setPadding(dp(14), dp(12), dp(14), dp(12));
-        card.setFocusable(true);
-        card.setOnClickListener(view -> showDetail(row));
-        card.addView(label(tab == 1 && parentEvent != null ? row.optString("yes_sub_title", row.optString("title")) : row.optString("title", row.optString("ticker")), 16, TEXT));
-        TextView quote = label("YES ask " + cents(KalshiClient.price(row, "yes_ask"))
-                + "    NO ask " + cents(KalshiClient.price(row, "no_ask"))
-                + (scanner ? "    Spread " + cents(spread(row)) : ""), 13, colors[2]);
-        quote.setPadding(0, dp(8), 0, 0);
-        card.addView(quote);
-        BigDecimal bid = KalshiClient.price(row, "yes_bid");
-        BigDecimal ask = KalshiClient.price(row, "yes_ask");
-        if ((scanner || parentEvent != null) && bid != null && ask != null && bid.compareTo(ask) <= 0) {
-            card.addView(graph(new float[]{bid.floatValue(), ask.floatValue()},
-                    "YES bid " + cents(bid) + ", ask " + cents(ask) + " on a zero to one dollar scale"),
-                    new LinearLayout.LayoutParams(MATCH, dp(20)));
+    /** Markets in a fresh scan that already have AI research saved within the last day. */
+    private List<JSONObject> researchedMarkets(Scanner.Result result) {
+        List<JSONObject> list = new ArrayList<>();
+        long cutoff = System.currentTimeMillis() - 24 * 3600_000L;
+        for (JSONObject event : result.events) {
+            JSONArray markets = event.optJSONArray("markets");
+            for (int i = 0; markets != null && i < markets.length(); i++) {
+                JSONObject market = markets.optJSONObject(i);
+                if (market == null) continue;
+                String ticker = market.optString("ticker");
+                if (!preferences.contains("ai." + ticker) && !aiCache.containsKey(ticker)) continue;
+                ClaudeResearch.Result research = research(ticker);
+                if (research != null && research.at > cutoff) list.add(market);
+            }
         }
-        LinearLayout.LayoutParams space = new LinearLayout.LayoutParams(MATCH, WRAP);
-        space.bottomMargin = dp(8);
-        content.addView(card, space);
+        return list;
     }
 
-    private JSONObject savedMarkets() {
-        try {
-            return new JSONObject(preferences.getString("watchlist", "{}"));
-        } catch (Exception ignored) {
-            return new JSONObject();
+    private void showEdges() {
+        LinearLayout content = page(Ui.BG);
+        content.addView(ui.headline("Edges", 34), ui.fillWithGap(4));
+        content.addView(ui.text("Ways to make money across every open Kalshi market, best first.", 15, Ui.MUTED), ui.fillWithGap(14));
+        LinearLayout status = ui.column();
+        content.addView(status, ui.fill());
+        HorizontalScrollView chipScroll = new HorizontalScrollView(this);
+        chipScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout chips = ui.row();
+        chipScroll.addView(chips);
+        content.addView(chipScroll, ui.fillWithGap(14));
+        LinearLayout list = ui.column();
+        content.addView(list, ui.fill());
+        Runnable render = () -> renderEdges(status, chips, list);
+        scanListener = render;
+        render.run();
+    }
+
+    private void renderEdges(LinearLayout status, LinearLayout chips, LinearLayout list) {
+        status.removeAllViews();
+        chips.removeAllViews();
+        list.removeAllViews();
+        if (scanning) {
+            LinearLayout row = ui.row();
+            ProgressBar spinner = new ProgressBar(this);
+            spinner.setIndeterminateTintList(ColorStateList.valueOf(Ui.ACCENT));
+            row.addView(spinner, new LinearLayout.LayoutParams(ui.dp(24), ui.dp(24)));
+            TextView text = ui.text(scanStatus, 15, Ui.INK);
+            text.setPadding(ui.dp(10), 0, 0, 0);
+            row.addView(text, ui.weight());
+            status.addView(row, ui.fillWithGap(14));
+        } else if (lastScan != null) {
+            LinearLayout row = ui.row();
+            row.addView(ui.text("Scanned " + compact(lastScan.marketsChecked) + " markets at "
+                    + DateTimeFormatter.ofPattern("h:mm a", Locale.US).withZone(ZoneId.systemDefault()).format(lastScan.finishedAt),
+                    14, Ui.MUTED), ui.weight());
+            TextView again = ui.chip("Scan again", false, this::startScan);
+            row.addView(again);
+            status.addView(row, ui.fillWithGap(12));
+            if (vault.has(Vault.ANTHROPIC)) {
+                status.addView(ui.outlineButton("Have the AI research the top 5 (≈$1)", Ui.ACCENT, Ui.ACCENT_SOFT,
+                        this::confirmAiBatch), ui.fillWithGap(14));
+            }
+        } else if (!scanStatus.isEmpty() && scanStatus.startsWith("The scan failed")) {
+            status.addView(errorCard("Scan didn't finish", scanStatus, this::startScan), ui.fillWithGap(14));
+        }
+        if (lastScan == null) {
+            if (!scanning) {
+                LinearLayout card = ui.card();
+                card.addView(ui.headline("Run your first scan", 22), ui.fillWithGap(8));
+                card.addView(ui.text("MarketEdge reads every open Kalshi market (takes a minute) and looks for:\n\n"
+                        + "•  Free money: price math that locks in a profit\n"
+                        + "•  Model edges: our weather model disagrees with the price\n"
+                        + "•  Likely wins: heavy favorites that settle soon\n"
+                        + "•  Movers: big swings worth researching\n\n"
+                        + "With an Anthropic key, the AI can research any of them too.", 15, Ui.INK), ui.fillWithGap(14));
+                card.addView(ui.primaryButton("Scan all markets", Ui.ACCENT, this::startScan), ui.fill());
+                list.addView(card, ui.fill());
+            }
+            return;
+        }
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        counts.put("All", lastScan.opportunities.size());
+        for (Scanner.Kind kind : Scanner.Kind.values()) counts.put(kind.label, 0);
+        for (Scanner.Opportunity o : lastScan.opportunities) counts.put(o.kind.label, counts.get(o.kind.label) + 1);
+        for (Map.Entry<String, Integer> entry : counts.entrySet()) {
+            if (entry.getValue() == 0 && !entry.getKey().equals("All")) continue;
+            String label = entry.getKey();
+            chips.addView(ui.chip(label + " " + entry.getValue(), label.equals(edgeFilter), () -> {
+                edgeFilter = label;
+                renderEdges(status, chips, list);
+            }));
+        }
+        int shown = 0;
+        for (Scanner.Opportunity o : lastScan.opportunities) {
+            if (!edgeFilter.equals("All") && !edgeFilter.equals(o.kind.label)) continue;
+            list.addView(edgeCard(o, false), ui.fillWithGap(12));
+            if (++shown >= 60) break;
+        }
+        if (shown == 0) {
+            list.addView(ui.text("Nothing here this time. Markets change fast, so scan again later.", 15, Ui.MUTED));
+        }
+        list.addView(ui.text("These are leads, not guarantees. Prices move, and the favorite doesn't always win.",
+                12.5f, Ui.MUTED), ui.margins(MATCH, WRAP, 0, 10, 0, 0));
+    }
+
+    private View edgeCard(Scanner.Opportunity o, boolean compactCard) {
+        LinearLayout card = ui.clickableCard(() -> {
+            if (o.market != null) open(() -> showMarket(o.market, o.event));
+            else if (o.event != null) open(() -> showEvent(o.event));
+        });
+        LinearLayout top = ui.row();
+        TextView context = ui.text(o.context, 13, Ui.MUTED);
+        context.setSingleLine();
+        context.setEllipsize(TextUtils.TruncateAt.END);
+        top.addView(context, ui.weight());
+        int fg, bg;
+        switch (o.kind) {
+            case FREE_MONEY: fg = Ui.GOLD; bg = Ui.GOLD_SOFT; break;
+            case NEAR_SURE: fg = Ui.YES; bg = Ui.YES_SOFT; break;
+            case MOVER: fg = Ui.INK; bg = Ui.SOFT; break;
+            default: fg = o.yes ? Ui.ACCENT : Ui.NO; bg = o.yes ? Ui.ACCENT_SOFT : Ui.NO_SOFT;
+        }
+        top.addView(ui.badge(o.badge, fg, bg), ui.margins(WRAP, WRAP, 8, 0, 0, 0));
+        card.addView(top, ui.fillWithGap(8));
+        TextView title = ui.headline(o.title, 19);
+        if (compactCard) {
+            title.setMaxLines(2);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+        }
+        card.addView(title, ui.fillWithGap(10));
+        if (!Double.isNaN(o.modelChance)) {
+            LinearLayout boxes = ui.row();
+            boxes.addView(numberBox("Market", pct(o.marketChance), false), ui.weight());
+            View gap = new View(this);
+            boxes.addView(gap, new LinearLayout.LayoutParams(ui.dp(8), 1));
+            boxes.addView(numberBox(o.kind == Scanner.Kind.AI ? "AI says" : "Model", pct(o.modelChance), true), ui.weight());
+            card.addView(boxes, ui.fillWithGap(10));
+        }
+        TextView why = ui.text(o.why, 14.5f, 0xFF3A404C);
+        if (compactCard) {
+            why.setMaxLines(3);
+            why.setEllipsize(TextUtils.TruncateAt.END);
+        }
+        card.addView(why, ui.fillWithGap(6));
+        TextView confidence = ui.strong(o.kind.label + " · " + o.confidence, 12.5f, Ui.MUTED);
+        card.addView(confidence, ui.fill());
+        return card;
+    }
+
+    private void confirmAiBatch() {
+        List<Scanner.Opportunity> picks = new ArrayList<>();
+        long cutoff = System.currentTimeMillis() - 6 * 3600_000L;
+        int near = 0, movers = 0;
+        for (Scanner.Opportunity o : lastScan.opportunities) {
+            if (o.market == null) continue;
+            ClaudeResearch.Result existing = research(o.market.optString("ticker"));
+            if (existing != null && existing.at > cutoff) continue;
+            if (o.kind == Scanner.Kind.NEAR_SURE && near < 3) { picks.add(o); near++; }
+            else if (o.kind == Scanner.Kind.MOVER && movers < 2) { picks.add(o); movers++; }
+        }
+        if (picks.isEmpty()) {
+            toast("Nothing new to research. Scan again later.");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Research " + picks.size() + " markets?")
+                .setMessage("The AI will search the news for each and give its own odds. Expect roughly 10–30¢ each, "
+                        + "billed to your Anthropic account. It takes a few minutes; you can keep using the app.")
+                .setPositiveButton("Research", (d, w) -> runAiBatch(picks))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void runAiBatch(List<Scanner.Opportunity> picks) {
+        String key = vault.get(Vault.ANTHROPIC);
+        String model = preferences.getString("ai.model", ClaudeResearch.OPUS);
+        scanning = true;
+        background.submit(() -> {
+            double spent = 0;
+            int done = 0;
+            String failure = null;
+            for (Scanner.Opportunity o : picks) {
+                final int index = done + 1;
+                main.post(() -> {
+                    scanStatus = "AI researching " + index + " of " + picks.size() + ": " + o.title;
+                    if (scanListener != null) scanListener.run();
+                });
+                try {
+                    ClaudeResearch.Result result = ClaudeResearch.research(key, model, o.market);
+                    spent += result.costDollars;
+                    main.post(() -> {
+                        saveResearch(o.market.optString("ticker"), result);
+                        addAiOpportunity(o.market, result);
+                    });
+                } catch (Exception error) {
+                    failure = ClaudeResearch.friendlyError(error);
+                    if (error instanceof Http.Failure && ((Http.Failure) error).status == 401) break;
+                }
+                done++;
+            }
+            double total = spent;
+            String problem = failure;
+            main.post(() -> {
+                scanning = false;
+                edgeFilter = "All";
+                toast(problem != null ? problem : "AI research done. Total cost about " + cents(total) + ".");
+                if (scanListener != null) scanListener.run();
+            });
+        });
+    }
+
+    // ---------------------------------------------------------------- watchlist
+
+    private JSONObject saved() {
+        try { return new JSONObject(preferences.getString("watchlist", "{}")); } catch (Exception e) { return new JSONObject(); }
+    }
+
+    private boolean watched(String ticker) {
+        return saved().has(ticker);
+    }
+
+    private void saveWatch(JSONObject market) {
+        JSONObject all = saved();
+        try { all.put(market.optString("ticker"), market); } catch (Exception ignored) { return; }
+        preferences.edit().putString("watchlist", all.toString()).apply();
+    }
+
+    private void toggleWatch(JSONObject market) {
+        JSONObject all = saved();
+        String ticker = market.optString("ticker");
+        if (all.has(ticker)) {
+            all.remove(ticker);
+            preferences.edit().putString("watchlist", all.toString()).apply();
+        } else {
+            saveWatch(market);
         }
     }
 
     private void showWatchlist() {
-        screen("Watchlist");
-        status.setText("Saved quotes · open a market to refresh");
-        JSONObject saved = savedMarkets();
-        panel("Saved markets", saved.length() == 0 ? "Open a market and tap Watch to save it." :
-                "Open any saved market to request a fresh quote.");
-        saved.keys().forEachRemaining(ticker -> {
-            JSONObject row = saved.optJSONObject(ticker);
-            if (row != null) rowCard(row, false);
-        });
-    }
-
-    private void showDetail(JSONObject selected) {
-        showingDetail = true;
-        screen("Market detail");
-        status.setText("Refreshing quote and depth…");
-        String ticker = selected.optString("ticker");
-        content.addView(button("Back", this::returnFromDetail));
-        panel(selected.optString("title", ticker), ticker);
-        Button watch = button(savedMarkets().has(ticker) ? "Remove from watchlist" : "Watch", () -> {
-            JSONObject saved = savedMarkets();
-            if (saved.has(ticker)) saved.remove(ticker);
-            else {
-                try { saved.put(ticker, selected); }
-                catch (Exception ignored) { return; }
-            }
-            preferences.edit().putString("watchlist", saved.toString()).apply();
-            showDetail(selected);
-        });
-        content.addView(watch);
-        request(() -> client.market(ticker), row -> {
-            status.setText("Quote checked " + timeNow());
-            panel("MarketEdge verdict", "");
-            TextView verdict = label("Checking for a matching independent model…", 17, colors[2]);
-            content.addView(verdict);
-            panel("Live prices", "YES ask " + cents(KalshiClient.price(row, "yes_ask"))
-                    + "    NO ask " + cents(KalshiClient.price(row, "no_ask")));
-            boolean tradable = "active".equals(row.optString("status")) && "binary".equals(row.optString("market_type"));
-            if (!tradable) {
-                verdict.setText("Pass · This contract is closed or does not have a supported binary payout.");
-                settlementRules(row);
-                return;
-            }
-            LinearLayout oddsBox = stack();
-            content.addView(oddsBox);
-            manualOdds(row);
-            WeatherResearch.Estimate cached = research.get(ticker);
-            boolean fresh = android.os.SystemClock.elapsedRealtime() - forecastFetchedAt < 30 * 60 * 1000L;
-            boolean matching = cached != null
-                    && row.optString("rules_primary").equals(cached.market.optString("rules_primary"))
-                    && row.optString("rules_secondary").equals(cached.market.optString("rules_secondary"));
-            if (fresh && matching) {
-                displayDecision(row, cached.withMarket(row), verdict, oddsBox);
-            } else if (WeatherResearch.cityFor(row) != null) {
-                request(() -> WeatherResearch.fetchEstimate(row), estimate -> displayDecision(row, estimate, verdict, oddsBox),
-                        error -> verdict.setText("Pass · Independent weather data could not be loaded."));
-            } else {
-                displayDecision(row, null, verdict, oddsBox);
-            }
-            settlementRules(row);
-        }, error -> {
-            status.setText("Quote unavailable");
-            panel("Could not refresh this contract", "It may have closed or Kalshi may be temporarily unavailable.");
-            content.addView(button("Retry", () -> showDetail(selected)));
-        });
-    }
-
-    private void displayDecision(JSONObject row, WeatherResearch.Estimate estimate, TextView verdict, LinearLayout target) {
-        if (estimate == null) {
-            verdict.setText("Pass · No independent forecast covers this contract yet.");
-        } else {
-            verdict.setText(decision(estimate));
-            target.addView(label("GFS via Open-Meteo · Uncalibrated model estimates", 13, MUTED));
-            showOdds(estimate, true, target);
-            showOdds(estimate, false, target);
+        LinearLayout content = page(Ui.BG);
+        content.addView(ui.headline("Watchlist", 34), ui.fillWithGap(14));
+        JSONObject all = saved();
+        if (all.length() == 0) {
+            LinearLayout card = ui.card();
+            card.addView(ui.headline("Nothing saved yet", 20), ui.fillWithGap(6));
+            card.addView(ui.text("Open any market and tap the star to keep an eye on it here.", 15, Ui.MUTED));
+            content.addView(card, ui.fill());
+            return;
         }
-        Button calculate = button("Load order book and calculator", () -> {});
-        calculate.setOnClickListener(view -> {
-            calculate.setEnabled(false);
-            calculate.setText("Loading visible depth…");
-            request(() -> client.book(row.optString("ticker")), book -> {
-                target.removeView(calculate);
-                calculator(book, estimate);
-            }, error -> {
-                calculate.setText("Retry loading depth");
-                calculate.setEnabled(true);
-                status.setText("Kalshi order book unavailable");
-            });
-        });
-        target.addView(calculate);
+        List<String> tickers = new ArrayList<>();
+        for (Iterator<String> keys = all.keys(); keys.hasNext(); ) tickers.add(keys.next());
+        for (String ticker : tickers) {
+            LinearLayout slot = ui.column();
+            content.addView(slot, ui.fillWithGap(12));
+            renderWatchCard(slot, all.optJSONObject(ticker));
+            request(() -> client.market(ticker), fresh -> {
+                saveWatch(fresh);
+                renderWatchCard(slot, fresh);
+            }, error -> { /* keep the saved quote */ });
+        }
     }
 
-    private void manualOdds(JSONObject row) {
-        panel("Test your own odds", "Enter the chance you think YES will win. The result uses your assumption and the current ask with estimated fees.");
-        EditText probability = edit("", InputType.TYPE_CLASS_NUMBER);
-        probability.setHint("Your YES chance (0–100%)");
-        probability.setContentDescription("Your estimated YES probability");
-        TextView comparison = label("", 14, MUTED);
-        content.addView(probability);
-        content.addView(button("Compare YES and NO", () -> {
-            try {
-                int yes = Integer.parseInt(probability.getText().toString());
-                if (yes < 0 || yes > 100) throw new NumberFormatException();
-                hideKeyboard(probability);
-                comparison.setText(scenario(row, true, yes / 100.0) + "\n" + scenario(row, false, (100 - yes) / 100.0));
-            } catch (NumberFormatException ignored) {
-                probability.setError("Enter a whole percent from 0 to 100");
-            }
-        }));
-        content.addView(comparison);
+    private void renderWatchCard(LinearLayout slot, JSONObject market) {
+        slot.removeAllViews();
+        if (market == null) return;
+        LinearLayout card = ui.clickableCard(() -> open(() -> showMarket(market, null)));
+        card.addView(ui.text(Scanner.until(Scanner.closes(market)), 13, Ui.MUTED), ui.fillWithGap(4));
+        card.addView(ui.headline(market.optString("title"), 18), ui.fillWithGap(8));
+        LinearLayout row = ui.row();
+        LinearLayout left = ui.column();
+        left.addView(ui.text(Scanner.label(market), 15, Ui.INK));
+        left.addView(ui.shareBar(chance(market), Ui.YES));
+        row.addView(left, ui.weight());
+        row.addView(ui.pill(pct(chance(market)), true));
+        Double model = modelChance(market);
+        if (model != null) row.addView(ui.badge("Model " + pct(model), Ui.ACCENT, Ui.ACCENT_SOFT), ui.margins(WRAP, WRAP, 8, 0, 0, 0));
+        card.addView(row, ui.fill());
+        slot.addView(card, ui.fill());
     }
 
-    private static String scenario(JSONObject row, boolean yes, double chance) {
-        BigDecimal cost = WeatherResearch.costAtAsk(row, yes);
-        String side = yes ? "YES" : "NO";
-        if (cost == null) return side + " · No executable ask";
-        double edge = chance - cost.doubleValue();
-        return side + " · Your odds " + percent(chance) + " · Break-even " + percent(cost.doubleValue())
-                + " · Estimated net " + signedDollars(edge) + " per contract";
-    }
-
-    private void settlementRules(JSONObject row) {
-        panel("Settlement rules", row.optString("rules_primary", "Unavailable")
-                + "\n" + row.optString("rules_secondary", ""));
-    }
-
-    private void calculator(JSONObject book, WeatherResearch.Estimate estimate) {
-        panel("Trade calculator", "Planning cash " + dollars(cash()) + " · Hypothetical entry");
-        Spinner side = select(new String[]{"Buy YES", "Buy NO"});
-        content.addView(side);
-        EditText number = edit("10", InputType.TYPE_CLASS_NUMBER);
-        number.setHint("Contracts");
-        number.setContentDescription("Contracts");
-        content.addView(number);
-        TextView result = label("", 15, TEXT);
-        LinearLayout visual = stack();
-        Runnable recalculate = () -> {
-            int quantity;
-            try { quantity = Integer.parseInt(number.getText().toString()); }
-            catch (NumberFormatException ignored) { quantity = 0; }
-            List<KalshiClient.Level> offers = KalshiClient.offers(book, side.getSelectedItemPosition() == 0);
-            KalshiClient.Quote quote = KalshiClient.estimate(offers, quantity);
-            visual.removeAllViews();
-            if (quote == null) {
-                result.setText("Enter a whole quantity supported by the visible order book.");
-                return;
-            }
-            BigDecimal kept = cash().subtract(quote.cost);
-            BigDecimal profit = BigDecimal.valueOf(quantity).subtract(quote.cost);
-            if (kept.signum() >= 0 && cash().signum() > 0) {
-                float riskShare = quote.cost.divide(cash(), 5, RoundingMode.HALF_UP).floatValue();
-                visual.addView(label("Cash exposed  " + dollars(quote.cost) + " of " + dollars(cash()), 13, colors[2]));
-                visual.addView(graph(new float[]{0f, riskShare}, "Share of cash at risk"),
-                        new LinearLayout.LayoutParams(MATCH, dp(24)));
-            }
-            boolean buyingYes = side.getSelectedItemPosition() == 0;
-            String model = estimate == null ? "" : "\nModel chance of profit  "
-                    + percent(profit.signum() > 0 ? estimate.probability(buyingYes) : 0)
-                    + "\nModel expected net  " + signedDollars(quantity * estimate.probability(buyingYes)
-                            - quote.cost.doubleValue());
-            result.setText("Estimated fees  " + dollars(quote.fees)
-                    + "\nMaximum loss  " + dollars(quote.cost)
-                    + "\nMaximum gain  " + dollars(profit)
-                    + (kept.signum() < 0 ? "\nThis quantity exceeds your planning cash."
-                    : "\nCash kept aside  " + dollars(kept)
-                    + "\nBalance if it loses  " + dollars(kept)
-                    + "\nBalance if it wins  " + dollars(cash().add(profit))) + model);
-        };
-        SeekBar quantitySlider = new SeekBar(this);
-        quantitySlider.setContentDescription("Quantity within planning cash");
-        Runnable updateSlider = () -> {
-            List<KalshiClient.Level> offers = KalshiClient.offers(book, side.getSelectedItemPosition() == 0);
-            int affordable = KalshiClient.affordable(offers, cash());
-            quantitySlider.setMax(affordable);
-            quantitySlider.setEnabled(affordable > 0);
-            try { quantitySlider.setProgress(Integer.parseInt(number.getText().toString())); }
-            catch (NumberFormatException ignored) { quantitySlider.setProgress(0); }
-        };
-        quantitySlider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(SeekBar view, int progress, boolean fromUser) {
-                if (fromUser) {
-                    number.setText(String.valueOf(Math.max(1, progress)));
-                    recalculate.run();
-                }
-            }
-            public void onStartTrackingTouch(SeekBar view) {}
-            public void onStopTrackingTouch(SeekBar view) {}
-        });
-        side.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            public void onItemSelected(AdapterView<?> parent, View view, int index, long id) {
-                updateSlider.run();
-                recalculate.run();
-            }
-            public void onNothingSelected(AdapterView<?> parent) {}
-        });
-        content.addView(quantitySlider);
-        content.addView(button("Calculate typed quantity", () -> {
-            hideKeyboard(number);
-            updateSlider.run();
-            recalculate.run();
-        }));
-        content.addView(button("Use maximum affordable quantity", () -> {
-            List<KalshiClient.Level> offers = KalshiClient.offers(book, side.getSelectedItemPosition() == 0);
-            number.setText(String.valueOf(KalshiClient.affordable(offers, cash())));
-            updateSlider.run();
-            recalculate.run();
-        }));
-        content.addView(visual);
-        content.addView(result);
-        recalculate.run();
-    }
+    // ---------------------------------------------------------------- settings
 
     private void showSettings() {
-        screen("Settings");
-        status.setText("Preferences saved on this device");
-        panel("Planning cash", "Set the amount used by the trade calculator.");
-        EditText amount = edit(cash().toPlainString(), InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
-        amount.setContentDescription("Planning cash in USD");
-        content.addView(amount);
-        TextView saved = label("", 13, colors[2]);
-        content.addView(button("Save cash amount", () -> {
+        LinearLayout content = page(Ui.BG);
+        content.addView(ui.headline("Settings", 34), ui.fillWithGap(16));
+
+        LinearLayout keys = ui.card();
+        keys.addView(ui.headline("API keys", 20), ui.fillWithGap(4));
+        keys.addView(ui.text("Saved encrypted on this phone only. They never leave it except to call that service.",
+                14, Ui.MUTED), ui.fillWithGap(8));
+        keyRow(keys, Vault.ANTHROPIC, "Anthropic (AI research)", "Lets the AI search the news and give odds. console.anthropic.com");
+        keyRow(keys, Vault.FRED, "FRED", "Inflation, jobs, Fed rate, GDP, gas data");
+        keyRow(keys, Vault.EIA, "EIA", "Weekly US gas prices");
+        keyRow(keys, Vault.BLS, "BLS", "Inflation and unemployment (backup source)");
+        content.addView(keys, ui.fillWithGap(14));
+
+        LinearLayout ai = ui.card();
+        ai.addView(ui.headline("AI model", 20), ui.fillWithGap(4));
+        ai.addView(ui.text("Opus is the sharpest. Sonnet costs about half as much per lookup.", 14, Ui.MUTED), ui.fillWithGap(10));
+        LinearLayout modelChips = ui.row();
+        ai.addView(modelChips, ui.fill());
+        Runnable[] drawModels = {null};
+        drawModels[0] = () -> {
+            modelChips.removeAllViews();
+            String chosen = preferences.getString("ai.model", ClaudeResearch.OPUS);
+            modelChips.addView(ui.chip("Opus 5.5", chosen.equals(ClaudeResearch.OPUS), () -> {
+                preferences.edit().putString("ai.model", ClaudeResearch.OPUS).apply();
+                drawModels[0].run();
+            }));
+            modelChips.addView(ui.chip("Sonnet 5.5", chosen.equals(ClaudeResearch.SONNET), () -> {
+                preferences.edit().putString("ai.model", ClaudeResearch.SONNET).apply();
+                drawModels[0].run();
+            }));
+        };
+        drawModels[0].run();
+        content.addView(ai, ui.fillWithGap(14));
+
+        LinearLayout scan = ui.card();
+        scan.addView(ui.headline("Scanner", 20), ui.fillWithGap(4));
+        scan.addView(ui.text("How far ahead to look for likely wins that settle soon.", 14, Ui.MUTED), ui.fillWithGap(10));
+        LinearLayout dayChips = ui.row();
+        scan.addView(dayChips, ui.fillWithGap(12));
+        Runnable[] drawDays = {null};
+        drawDays[0] = () -> {
+            dayChips.removeAllViews();
+            int chosen = preferences.getInt("scan.days", 14);
+            for (int days : new int[]{3, 7, 14, 30}) {
+                dayChips.addView(ui.chip(days + " days", days == chosen, () -> {
+                    preferences.edit().putInt("scan.days", days).apply();
+                    drawDays[0].run();
+                }));
+            }
+        };
+        drawDays[0].run();
+        Switch weatherSwitch = new Switch(this);
+        weatherSwitch.setText("Run the weather model during scans");
+        weatherSwitch.setTextSize(15);
+        weatherSwitch.setTextColor(Ui.INK);
+        weatherSwitch.setChecked(preferences.getBoolean("scan.weather", true));
+        weatherSwitch.setOnCheckedChangeListener((v, on) -> preferences.edit().putBoolean("scan.weather", on).apply());
+        scan.addView(weatherSwitch, ui.fill());
+        content.addView(scan, ui.fillWithGap(14));
+
+        LinearLayout cashCard = ui.card();
+        cashCard.addView(ui.headline("Planning cash", 20), ui.fillWithGap(4));
+        cashCard.addView(ui.text("Used by the trade planner to size bets.", 14, Ui.MUTED), ui.fillWithGap(8));
+        LinearLayout cashRow = ui.row();
+        EditText amount = new EditText(this);
+        amount.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        amount.setText(cash().toPlainString());
+        amount.setTextSize(16);
+        amount.setContentDescription("Planning cash in dollars");
+        cashRow.addView(amount, ui.weight());
+        cashRow.addView(ui.chip("Save", false, () -> {
             try {
-                BigDecimal value = new BigDecimal(amount.getText().toString()).setScale(2, RoundingMode.UNNECESSARY);
+                BigDecimal value = new BigDecimal(amount.getText().toString()).setScale(2, java.math.RoundingMode.HALF_UP);
                 if (value.signum() < 0 || value.compareTo(new BigDecimal("1000000")) > 0) throw new ArithmeticException();
                 preferences.edit().putString("cash", value.toPlainString()).apply();
                 hideKeyboard(amount);
-                saved.setText("Planning cash saved.");
-            } catch (IllegalArgumentException | ArithmeticException ignored) {
-                saved.setText("Enter an amount from $0 to $1,000,000 with up to two decimals.");
+                toast("Saved");
+            } catch (RuntimeException e) {
+                toast("Enter an amount from $0 to $1,000,000");
             }
         }));
-        content.addView(saved);
-        panel("Appearance", "");
-        Spinner themes = select(THEME_NAMES);
-        themes.setSelection(preferences.getInt("theme", 0));
-        content.addView(themes);
-        content.addView(button("Apply theme", () -> {
-            preferences.edit().putInt("theme", themes.getSelectedItemPosition()).apply();
-            buildShell();
-            showTab(3);
-        }));
-        panel("Market feed", "Kalshi public data. No account or API key is required.");
-        Switch combos = new Switch(this);
-        combos.setText("Include combination markets");
-        combos.setTextColor(TEXT);
-        combos.setChecked(preferences.getBoolean("combos", false));
-        combos.setPadding(0, dp(12), 0, dp(12));
-        combos.setOnCheckedChangeListener((view, enabled) -> {
-            preferences.edit().putBoolean("combos", enabled).apply();
-            cursor = "";
+        cashCard.addView(cashRow, ui.fill());
+        content.addView(cashCard, ui.fillWithGap(14));
+
+        content.addView(ui.text("MarketEdge reads public Kalshi prices and never places trades: you buy in the Kalshi app. "
+                + "Everything here is a lead to check, not financial advice.", 13, Ui.MUTED), ui.fill());
+    }
+
+    private void keyRow(LinearLayout target, String id, String name, String purpose) {
+        target.addView(ui.divider());
+        LinearLayout row = ui.row();
+        row.setPadding(0, ui.dp(12), 0, ui.dp(12));
+        LinearLayout text = ui.column();
+        text.addView(ui.strong(name, 16, Ui.INK));
+        text.addView(ui.text(purpose, 13.5f, Ui.MUTED));
+        row.addView(text, ui.weight());
+        boolean has = vault.has(id);
+        row.addView(ui.badge(has ? "Saved" : "Add", has ? Ui.YES : Ui.ACCENT, has ? Ui.YES_SOFT : Ui.ACCENT_SOFT),
+                ui.margins(WRAP, WRAP, 8, 0, 0, 0));
+        ui.clickable(row, ui.shape(Ui.SURFACE, 0, 0), () -> keyDialog(id, name));
+        target.addView(row, ui.fill());
+    }
+
+    private void keyDialog(String id, String name) {
+        LinearLayout box = ui.column();
+        box.setPadding(ui.dp(22), ui.dp(8), ui.dp(22), 0);
+        EditText field = new EditText(this);
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        field.setHint(vault.has(id) ? "Paste a new key to replace it" : "Paste your " + name + " key");
+        field.setSingleLine();
+        field.setTypeface(Typeface.MONOSPACE);
+        box.addView(field, ui.fill());
+        TextView note = ui.text("", 14, Ui.MUTED);
+        box.addView(note, ui.fill());
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(name)
+                .setView(box)
+                .setPositiveButton("Save", null)
+                .setNegativeButton("Cancel", null);
+        if (vault.has(id)) builder.setNeutralButton("Remove", (d, w) -> {
+            vault.remove(id);
+            aiCache.clear();
+            show(this::showSettings);
         });
-        content.addView(combos);
+        AlertDialog dialog = builder.create();
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String value = field.getText().toString().trim();
+            if (value.length() < 8 || value.contains(" ")) {
+                note.setText("That doesn't look like a key.");
+                return;
+            }
+            note.setText("Checking the key…");
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+            network.submit(() -> {
+                String message;
+                boolean ok;
+                try {
+                    message = id.equals(Vault.ANTHROPIC) ? testAnthropic(value) : EconData.test(id, value);
+                    ok = true;
+                } catch (Http.Failure failure) {
+                    ok = failure.status != 401 && failure.status != 403;
+                    message = ok ? "Saved, but the service answered HTTP " + failure.status + ". It may be busy."
+                            : "The service rejected that key.";
+                } catch (Exception error) {
+                    ok = true;
+                    message = "Saved. Couldn't test it right now (no connection?).";
+                }
+                boolean save = ok;
+                String text = message;
+                main.post(() -> {
+                    if (save && vault.put(id, value)) {
+                        toast(text);
+                        dialog.dismiss();
+                        show(this::showSettings);
+                    } else {
+                        note.setText(save ? "Couldn't store the key on this phone." : text);
+                        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+                    }
+                });
+            });
+        }));
+        dialog.show();
+    }
+
+    /** Lists models: a free call that proves the key works. */
+    private static String testAnthropic(String key) throws Exception {
+        Map<String, String> headers = new HashMap<>();
+        headers.put("x-api-key", key);
+        headers.put("anthropic-version", "2026-10-21");
+        Http.getJson("https://api.anthropic.com/v1/models?limit=1", headers);
+        return "Anthropic key works.";
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private View loadingRow(String message) {
+        LinearLayout row = ui.row();
+        row.setPadding(0, ui.dp(16), 0, ui.dp(16));
+        ProgressBar spinner = new ProgressBar(this);
+        spinner.setIndeterminateTintList(ColorStateList.valueOf(Ui.ACCENT));
+        row.addView(spinner, new LinearLayout.LayoutParams(ui.dp(22), ui.dp(22)));
+        TextView text = ui.text(message, 15, Ui.MUTED);
+        text.setPadding(ui.dp(10), 0, 0, 0);
+        row.addView(text);
+        return row;
+    }
+
+    private View errorCard(String title, String message, Runnable retry) {
+        LinearLayout card = ui.card();
+        card.addView(ui.headline(title, 19), ui.fillWithGap(4));
+        card.addView(ui.text(message, 15, Ui.MUTED), ui.fillWithGap(12));
+        card.addView(ui.outlineButton("Try again", Ui.INK, 0xFFDCDFE5, retry), ui.fill());
+        return card;
+    }
+
+    /** Market's YES chance: bid/ask midpoint, else last trade, else ask. */
+    static double chance(JSONObject market) {
+        BigDecimal bid = KalshiClient.price(market, "yes_bid");
+        BigDecimal ask = KalshiClient.price(market, "yes_ask");
+        if (bid != null && ask != null && ask.compareTo(bid) >= 0) return (bid.doubleValue() + ask.doubleValue()) / 2;
+        BigDecimal last = KalshiClient.anyPrice(market, "last_price");
+        if (last != null && last.signum() > 0) return last.doubleValue();
+        if (ask != null) return ask.doubleValue();
+        return bid == null ? 0 : bid.doubleValue();
+    }
+
+    private static String pct(double share) {
+        if (Double.isNaN(share)) return "—";
+        long value = Math.round(share * 100);
+        if (value == 0 && share > 0) return "<1%";
+        if (value == 100 && share < 1) return ">99%";
+        return value + "%";
+    }
+
+    private static String cents(double dollars) {
+        return Math.round(dollars * 100) + "¢";
+    }
+
+    private static String money(double dollars) {
+        return NumberFormat.getCurrencyInstance(Locale.US).format(dollars);
+    }
+
+    private static String signed(double dollars) {
+        return (dollars < 0 ? "−" : "+") + money(Math.abs(dollars));
+    }
+
+    private static String compact(double value) {
+        if (value >= 1e6) return String.format(Locale.US, "%.1fM", value / 1e6);
+        if (value >= 1e3) return String.format(Locale.US, "%.1fK", value / 1e3);
+        return String.format(Locale.US, "%.0f", value);
+    }
+
+    private static String priceText(JSONObject market, String key) {
+        BigDecimal value = KalshiClient.price(market, key);
+        return value == null ? "—" : cents(value.doubleValue());
+    }
+
+    private static String localTime(String iso) {
+        try {
+            return DateTimeFormatter.ofPattern("EEE MMM d, h:mm a", Locale.US).withZone(ZoneId.systemDefault())
+                    .format(Instant.parse(iso));
+        } catch (RuntimeException e) {
+            return "unknown";
+        }
+    }
+
+    private static String ago(long millis) {
+        long minutes = (System.currentTimeMillis() - millis) / 60000;
+        if (minutes < 1) return "just now";
+        if (minutes < 60) return minutes + " min ago";
+        if (minutes < 48 * 60) return (minutes / 60) + "h ago";
+        return (minutes / 1440) + " days ago";
+    }
+
+    private BigDecimal cash() {
+        try { return new BigDecimal(preferences.getString("cash", "1000.00")); } catch (RuntimeException e) { return new BigDecimal("1000.00"); }
     }
 
     private void hideKeyboard(View view) {
         InputMethodManager keyboard = getSystemService(InputMethodManager.class);
         if (keyboard != null) keyboard.hideSoftInputFromWindow(view.getWindowToken(), 0);
-    }
-
-    private Spinner select(String[] items) {
-        Spinner view = new Spinner(this);
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, items);
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        view.setAdapter(adapter);
-        view.setMinimumHeight(dp(48));
-        return view;
-    }
-
-    private EditText edit(String value, int inputType) {
-        EditText field = new EditText(this);
-        field.setSingleLine();
-        field.setInputType(inputType);
-        field.setText(value);
-        field.setTextColor(TEXT);
-        return field;
-    }
-
-    private BigDecimal cash() {
-        return new BigDecimal(preferences.getString("cash", "1000.00"));
-    }
-
-    private static String cents(BigDecimal price) {
-        return price == null ? "—" : price.movePointRight(2).stripTrailingZeros().toPlainString() + "¢";
-    }
-
-    private static String dollars(BigDecimal price) {
-        return NumberFormat.getCurrencyInstance(Locale.US).format(price);
-    }
-
-    private static String timeNow() {
-        return LocalTime.now().format(DateTimeFormatter.ofPattern("h:mm a", Locale.US));
-    }
-
-    @Override public void onBackPressed() {
-        if (showingDetail) returnFromDetail();
-        else if (tab != 0) showTab(0);
-        else super.onBackPressed();
     }
 }

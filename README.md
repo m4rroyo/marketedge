@@ -53,7 +53,7 @@ The read-only sample endpoints are `/api/sources/fred/sample` (seasonally adjust
 
 ## Android
 
-MarketEdge has a native Android app that reads public Kalshi markets directly. See the [Android features and build instructions](android/README.md).
+The main app is now the native Android app. It runs on its own (no server needed), and GitHub builds a fresh APK on every push. See [android/README.md](android/README.md) for downloads, features and API keys.
 
 ## Preferences and trade planning
 

@@ -1,0 +1,141 @@
+package com.marketedge.app;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.lang.reflect.Method;
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+
+/** Plain-JVM checks for the money math. Run by .github/workflows/android.yml. */
+public final class LogicTest {
+    private static int failures;
+
+    public static void main(String[] args) throws Exception {
+        bundleNoLocksProfit();
+        bundleSkipsFairPrices();
+        bundleYesNeedsCoverage();
+        nearSureRanksBySettlement();
+        moverNeedsVolume();
+        feesMatchKalshiFormula();
+        parsesClaudeJson();
+        aiPickNeedsEdge();
+        if (failures > 0) {
+            System.out.println(failures + " check(s) failed");
+            System.exit(1);
+        }
+        System.out.println("All logic checks passed");
+    }
+
+    private static void check(boolean ok, String name) {
+        System.out.println((ok ? "PASS " : "FAIL ") + name);
+        if (!ok) failures++;
+    }
+
+    private static JSONObject market(String ticker, String yesAsk, String noAsk, String closeIn) throws Exception {
+        return new JSONObject().put("ticker", ticker).put("status", "active").put("market_type", "binary")
+                .put("yes_ask_dollars", yesAsk).put("no_ask_dollars", noAsk)
+                .put("yes_bid_dollars", new BigDecimal(yesAsk).subtract(new BigDecimal("0.01")).toPlainString())
+                .put("volume", 5000).put("volume_24h", 2000)
+                .put("close_time", Instant.now().plusSeconds(Long.parseLong(closeIn)).toString())
+                .put("yes_sub_title", ticker);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Scanner.Opportunity> run(String method, Object... args) throws Exception {
+        List<Scanner.Opportunity> out = new ArrayList<>();
+        Object[] full = new Object[args.length + 1];
+        System.arraycopy(args, 0, full, 0, args.length);
+        full[args.length] = out;
+        for (Method m : Scanner.class.getDeclaredMethods()) {
+            if (m.getName().equals(method)) {
+                m.setAccessible(true);
+                m.invoke(null, full);
+            }
+        }
+        return out;
+    }
+
+    private static void bundleNoLocksProfit() throws Exception {
+        // Three exclusive outcomes, NO asks 0.60 + 0.62 + 0.70 = 1.92 < payout of 2.
+        JSONArray markets = new JSONArray()
+                .put(market("A", "0.41", "0.60", "86400"))
+                .put(market("B", "0.39", "0.62", "86400"))
+                .put(market("C", "0.31", "0.70", "86400"));
+        JSONObject event = new JSONObject().put("event_ticker", "EV").put("title", "Who wins?")
+                .put("mutually_exclusive", true).put("markets", markets);
+        List<Scanner.Opportunity> found = run("bundles", event, markets);
+        Scanner.Opportunity lock = found.stream().filter(o -> o.badge.endsWith("locked")).findFirst().orElse(null);
+        check(lock != null && lock.profitPerContract > 0.025 && lock.profitPerContract < 0.04,
+                "NO bundle finds ~3¢ locked profit after fees (8¢ gap minus ~5¢ fees) (" + (lock == null ? "none" : lock.profitPerContract) + ")");
+    }
+
+    private static void bundleSkipsFairPrices() throws Exception {
+        JSONArray markets = new JSONArray()
+                .put(market("A", "0.51", "0.50", "86400"))
+                .put(market("B", "0.51", "0.50", "86400"));
+        JSONObject event = new JSONObject().put("event_ticker", "EV").put("mutually_exclusive", true).put("markets", markets);
+        check(run("bundles", event, markets).isEmpty(), "No bundle when prices add up past $1");
+        JSONObject loose = new JSONObject().put("event_ticker", "EV").put("mutually_exclusive", false).put("markets", markets);
+        check(run("bundles", loose, markets).isEmpty(), "No bundle for non-exclusive events");
+    }
+
+    private static void bundleYesNeedsCoverage() throws Exception {
+        JSONArray markets = new JSONArray()
+                .put(market("A", "0.45", "0.56", "86400"))
+                .put(market("B", "0.45", "0.56", "86400"));
+        JSONObject event = new JSONObject().put("event_ticker", "EV").put("mutually_exclusive", true).put("markets", markets);
+        List<Scanner.Opportunity> found = run("bundles", event, markets);
+        check(found.size() == 1 && found.get(0).confidence.contains("must happen"),
+                "Cheap YES bundle is flagged as needing full coverage");
+    }
+
+    private static void nearSureRanksBySettlement() throws Exception {
+        JSONObject event = new JSONObject().put("event_ticker", "EV").put("title", "Thing").put("category", "Economics");
+        List<Scanner.Opportunity> soon = run("nearSure", event, market("S", "0.95", "0.06", "86400"), Instant.now(), 14);
+        List<Scanner.Opportunity> later = run("nearSure", event, market("L", "0.95", "0.06", "864000"), Instant.now(), 14);
+        check(soon.size() == 1 && later.size() == 1 && soon.get(0).score > later.get(0).score,
+                "Same 95¢ favorite ranks higher when it settles sooner");
+        List<Scanner.Opportunity> far = run("nearSure", event, market("F", "0.95", "0.06", "3000000"), Instant.now(), 14);
+        check(far.isEmpty(), "Ignores favorites outside the day window");
+        List<Scanner.Opportunity> coin = run("nearSure", event, market("C", "0.55", "0.46", "86400"), Instant.now(), 14);
+        check(coin.isEmpty(), "Ignores coin flips");
+    }
+
+    private static void moverNeedsVolume() throws Exception {
+        JSONObject event = new JSONObject().put("event_ticker", "EV").put("title", "Thing");
+        JSONObject jumped = market("M", "0.70", "0.31", "86400").put("last_price_dollars", "0.70").put("previous_price_dollars", "0.45");
+        check(run("mover", event, jumped).size() == 1, "Flags a 25-point jump with volume");
+        JSONObject thin = market("T", "0.70", "0.31", "86400").put("last_price_dollars", "0.70")
+                .put("previous_price_dollars", "0.45").put("volume_24h", 20);
+        check(run("mover", event, thin).isEmpty(), "Ignores jumps on thin volume");
+    }
+
+    private static void feesMatchKalshiFormula() {
+        // 7% × 100 × 0.5 × 0.5 = $1.75 for 100 contracts at 50¢.
+        check(KalshiClient.fee(new BigDecimal("0.50"), 100).compareTo(new BigDecimal("1.75")) == 0, "Fee at 50¢ x100 is $1.75");
+        check(KalshiClient.allIn(new BigDecimal("0.50")).compareTo(new BigDecimal("0.5175")) == 0, "All-in price at 50¢ is 51.75¢");
+    }
+
+    private static void parsesClaudeJson() {
+        String reply = "I looked at several sources {like this}.\n\n{\"probability_yes\": 72, \"confidence\": \"medium\","
+                + " \"summary\": \"Polls favor it, but {it} is close.\", \"key_points\": [\"a\"], \"sources\": []}";
+        JSONObject parsed = ClaudeResearch.lastJsonObject(reply);
+        check(parsed != null && parsed.optInt("probability_yes") == 72, "Pulls the final JSON out of Claude's reply");
+        check(ClaudeResearch.lastJsonObject("no json here") == null, "Returns null when there is no JSON");
+    }
+
+    private static void aiPickNeedsEdge() throws Exception {
+        ClaudeResearch.Result research = new ClaudeResearch.Result();
+        research.probabilityYes = 0.80;
+        research.confidence = "high";
+        research.summary = "Strong evidence.";
+        JSONObject cheap = market("X", "0.60", "0.41", "86400").put("title", "Will X happen?");
+        Scanner.Opportunity pick = Scanner.fromResearch(cheap, research);
+        check(pick != null && pick.yes && pick.profitPerContract > 0.15, "AI at 80% vs 60¢ YES leans YES");
+        JSONObject fair = market("Y", "0.79", "0.22", "86400").put("title", "Will Y happen?");
+        check(Scanner.fromResearch(fair, research) == null, "No AI pick when price matches the estimate");
+    }
+}

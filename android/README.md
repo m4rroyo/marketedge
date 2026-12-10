@@ -1,14 +1,44 @@
 # MarketEdge for Android
 
-MarketEdge 0.3 is a native Android 8+ app. It uses Android views for market browsing, an opportunity review screen, watchlist, settings, and a trade calculator. The four tabs stay outside the screen's scrollable area. The native application connects directly to Kalshi's public HTTPS endpoints and does not use an embedded browser, OpenAI sign-in, or the MarketEdge server. It requires an internet connection to fetch live prices and depth.
+MarketEdge 1.0 is a native Android 8+ app. It talks straight to Kalshi's public API from your phone, so it needs no server, no Codex and no Kalshi account. It only reads prices: you place trades in the Kalshi app.
 
-Market lists use 40-contract cursor pages. Combination markets can be enabled in Settings. The watchlist, themes, and planning cash are stored on the device. These native settings use a separate storage format from prior web-based builds. The scanner shows markets with reviewable spreads on the current page, with PASS and an explicit explanation that independent forecast models are unavailable in this build. The standalone build does not include the web server's keyed FRED, BLS, or EIA integrations.
+## Get the app
 
-The calculator estimates hypothetical binary fills from the opposing order-book ladder. It uses the general taker fee estimate and does not place orders or reserve funds.
+Every push builds a signed APK with GitHub Actions ([workflow](../.github/workflows/android.yml)):
 
-## Build the APK
+- `main` builds go to the **latest-apk** release: `https://github.com/m4rroyo/marketedge/releases/tag/latest-apk`
+- `claude/*` branch builds go to the **preview-apk** pre-release.
 
-Install Android API 35 and Android SDK Build-Tools 35.0.0, a Java 21 development kit, and the `zip` CLI. From the repository root run:
+On your phone, open the release, tap `MarketEdge.apk`, and allow installs from your browser when Android asks.
+
+The workflow keeps one signing key in the Actions cache so updates install over the old app. For a key that never changes, add two repository secrets: `MARKETEDGE_KEYSTORE_B64` (a base64-encoded `.jks`) and `MARKETEDGE_KEYSTORE_PASSWORD`.
+
+## What's in it
+
+- **Explore**: search, category tabs, and event cards with each outcome's chance as a percent.
+- **Event** and **market** pages: market chance vs our model, a plain-English verdict, a trade planner that walks the order book with estimated fees, the official data behind econ markets, and the settlement rules.
+- **Edges** (the scanner): reads every open event and ranks:
+  - **Free money**: buying every NO (or every YES) in a mutually exclusive event for less than it must pay out.
+  - **Model edges**: the GFS ensemble weather model for daily-high markets in seven cities.
+  - **AI picks**: Claude researches a market on the web and gives its own odds.
+  - **Likely wins**: 85–98.5¢ favorites that settle within your chosen window, ranked by return per day.
+  - **Movers**: 10+ point moves in a day on real volume.
+- **Watchlist** and **Settings**.
+
+## API keys
+
+Settings → API keys. Keys are encrypted with an Android Keystore key and stay on the phone. Each is optional:
+
+| Key | Used for |
+| --- | --- |
+| Anthropic | AI research (Claude with web search). About 10–30¢ per lookup on your Anthropic bill. |
+| FRED | Gas, CPI, unemployment, payrolls, Fed target, GDP and mortgage data on econ markets. |
+| EIA | Weekly US retail gas price (preferred over FRED for gas). |
+| BLS | CPI and unemployment when no FRED key is set. |
+
+## Build it yourself
+
+Install Android API 35, Build-Tools 35.0.0, a Java 21 JDK and `zip`, then:
 
 ```sh
 export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
@@ -16,11 +46,10 @@ export ANDROID_PLATFORM_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
 ./android/build-apk.sh
 ```
 
-The build writes `android/build/MarketEdge.apk` and verifies its signature. It creates a local development signing key in the ignored build directory. Keep the same key for installed app updates. For distribution, provide a dedicated signing keystore via `MARKETEDGE_ANDROID_KEYSTORE`, `MARKETEDGE_ANDROID_STOREPASS`, and optionally `MARKETEDGE_ANDROID_KEY_ALIAS`. The optional `MARKETEDGE_ECJ_JAR` selects Eclipse's compiler when a Java runtime is available without javac.
+The logic checks in `android/test/LogicTest.java` run on a plain JDK with the `org.json` jar; the workflow shows the command.
 
-Version 0.4 opens on Scanner. Each scan checks up to three pages, ranks markets by the YES bid–ask gap, and shows up to six candidates for manual review. Markets lists eight contracts per page with direct ticker lookup. Quote range graphics and a calculator slider show the spread and potential cash exposure.
+## Limits
 
-
-Version 0.5 adds **Scanner → Run NYC weather forecast**. The app matches future NYC daily-high above/below contracts by their exact CLINYC rules, date, and strike. It counts GFS ensemble members from Open-Meteo that satisfy each rule after rounding forecast temperatures to whole Fahrenheit degrees. It displays YES and NO separately with the one-contract fee estimate, break-even probability, expected net value, and ±1°F sensitivity. The ensemble agreement is uncalibrated. The sensitivity range is a scenario check, and it does not measure statistical confidence or settlement-provider error. Same-day forecasts, other cities, and temperature bands are outside this implementation.
-
-Version 0.6 adds event groups and category filters using Kalshi's open-event catalog. Categories reflect the event pages loaded so far. Native weather coverage now includes New York City, Chicago, Miami, Los Angeles, Austin, and Denver, including exact temperature ranges when the contract's date, station, rule, and strike agree. Open a supported contract to fetch its model directly. **Lean YES** or **Lean NO** requires a positive expected value after estimated fees in all three temperature scenarios. **Pass** covers missing evidence, pricing below break-even, and estimates that fail the sensitivity check. For other binary contracts, enter your own YES odds to compare fee-inclusive break-even and expected net returns for both sides.
+- Fees use Kalshi's general taker formula (7% × price × (1 − price)), estimated on a 100-contract order. Some series differ.
+- "Free money" assumes you can fill every leg at the listed price. Check depth before buying.
+- The weather model is an uncalibrated ensemble count. The AI can be wrong. Treat everything as a lead.

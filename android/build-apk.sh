@@ -13,8 +13,12 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/classes" "$work/dex"
 
 "$ANDROID_BUILD_TOOLS/aapt2" compile --dir android/res -o "$work/resources.zip"
+version_flags=()
+if [[ -n "${MARKETEDGE_VERSION_CODE:-}" ]]; then
+    version_flags+=(--version-code "$MARKETEDGE_VERSION_CODE" --replace-version)
+fi
 "$ANDROID_BUILD_TOOLS/aapt2" link --manifest android/AndroidManifest.xml -I "$ANDROID_PLATFORM_JAR" \
-    -o "$work/resources.apk" "$work/resources.zip"
+    "${version_flags[@]}" -o "$work/resources.apk" "$work/resources.zip"
 if [[ -n "${MARKETEDGE_ECJ_JAR:-}" ]]; then
     java -jar "$MARKETEDGE_ECJ_JAR" -source 8 -target 8 -classpath "$ANDROID_PLATFORM_JAR" \
         -d "$work/classes" android/src/*.java

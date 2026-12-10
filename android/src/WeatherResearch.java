@@ -23,7 +23,8 @@ final class WeatherResearch {
         MIAMI("Miami", "CLIMIA", "KXHIGHMIA", "America/New_York", 25.796, -80.287),
         LOS_ANGELES("Los Angeles", "CLILAX", "KXHIGHLAX", "America/Los_Angeles", 33.942, -118.408),
         AUSTIN("Austin", "CLIAUS", "KXHIGHAUS", "America/Chicago", 30.194, -97.67),
-        DENVER("Denver", "CLIDEN", "KXHIGHDEN", "America/Denver", 39.856, -104.673);
+        DENVER("Denver", "CLIDEN", "KXHIGHDEN", "America/Denver", 39.856, -104.673),
+        PHILADELPHIA("Philadelphia", "CLIPHL", "KXHIGHPHIL", "America/New_York", 39.873, -75.227);
 
         final String label, station, series, zone;
         final double lat, lon;
