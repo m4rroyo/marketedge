@@ -100,6 +100,7 @@ public final class MarketEdgeActivity extends Activity {
         ui = new Ui(this);
         preferences = getSharedPreferences("MarketEdgeNative", MODE_PRIVATE);
         vault = new Vault(preferences);
+        PaperRunner.loadWeatherBias(preferences);
         buildShell();
         try { PaperRunner.schedule(this); } catch (RuntimeException ignored) { /* background grading off */ }
         showTab(state == null ? 0 : state.getInt("tab", 0));
@@ -1272,6 +1273,7 @@ public final class MarketEdgeActivity extends Activity {
                     scanStatus = message;
                     if (scanListener != null) scanListener.run();
                 }));
+                PaperRunner.saveWeatherBias(preferences);
                 main.post(() -> {
                     weather.putAll(result.weather);
                     econ.putAll(result.econ);
@@ -1501,6 +1503,13 @@ public final class MarketEdgeActivity extends Activity {
         card.addView(why, ui.fillWithGap(6));
         TextView confidence = ui.strong(o.kind.label + " · " + o.confidence, 12.5f, Ui.MUTED);
         card.addView(confidence, ui.fill());
+        String warning = scoreWarning(o);
+        if (warning != null) {
+            LinearLayout warnRow = ui.row();
+            warnRow.addView(ui.badge("Losing on scoreboard", Ui.NO, Ui.NO_SOFT));
+            card.addView(warnRow, ui.margins(MATCH, WRAP, 0, 10, 0, 0));
+            card.addView(ui.text(warning, 13.5f, Ui.NO), ui.margins(MATCH, WRAP, 0, 4, 0, 0));
+        }
         return card;
     }
 
@@ -1935,7 +1944,10 @@ public final class MarketEdgeActivity extends Activity {
                 : "Won " + total.wins + " of " + total.settled + " (" + pct(total.winRate()) + ") · "
                 + signedPct(total.roi()) + " on " + money(total.staked) + " bet";
         hero.addView(ui.text(line, 15, Ui.INK), ui.fillWithGap(4));
-        hero.addView(ui.text(total.open + " still open · " + money(total.openStake) + " riding", 14, Ui.MUTED));
+        hero.addView(ui.text(total.open + " still open · " + money(total.openStake) + " riding", 14, Ui.MUTED),
+                ui.fillWithGap(10));
+        hero.addView(verdictBadgeRow(total), ui.fillWithGap(4));
+        hero.addView(ui.text(PaperBook.verdictLine(total), 14, Ui.INK), ui.fill());
         board.addView(hero, ui.fillWithGap(18));
 
         groupSection(board, "By pick type", "Did each kind of pick make money, and did it beat the price we paid?",
@@ -1966,6 +1978,15 @@ public final class MarketEdgeActivity extends Activity {
             calibration.addView(row, ui.fill());
         }
         if (!any) calibration.addView(ui.text("Fills in once bets settle.", 15, Ui.MUTED));
+        if (total.settled > 0) {
+            calibration.addView(ui.divider());
+            String sharper = total.settled < PaperBook.MIN_SETTLED ? " Too few settled bets to compare yet."
+                    : total.brierOurs() < total.brierMarket() - 0.005 ? " Our odds have been closer to what happened than Kalshi's price."
+                    : total.brierOurs() > total.brierMarket() + 0.005 ? " Kalshi's price has been closer to what happened than our odds."
+                    : " About even with Kalshi's price.";
+            calibration.addView(ui.text(String.format(Locale.US, "Accuracy score (lower is better): ours %.3f · Kalshi's price %.3f.",
+                    total.brierOurs(), total.brierMarket()) + sharper, 13.5f, Ui.MUTED), ui.margins(MATCH, WRAP, 0, 8, 0, 0));
+        }
         board.addView(calibration, ui.fillWithGap(18));
 
         groupSection(board, "By category", null, stats.byCategory.values());
@@ -2088,10 +2109,40 @@ public final class MarketEdgeActivity extends Activity {
                     : "Won " + g.wins + "/" + g.settled + " (" + pct(g.winRate()) + ") · price implied "
                     + pct(g.implied()) + " · " + signedPct(g.roi()) + (g.open > 0 ? " · " + g.open + " open" : "");
             row.addView(ui.text(detail, 13.5f, Ui.MUTED));
+            if (g.settled > 0) row.addView(verdictBadgeRow(g), ui.margins(MATCH, WRAP, 0, 6, 0, 0));
             card.addView(row, ui.fill());
         }
         if (first) card.addView(ui.text("Nothing yet.", 15, Ui.MUTED));
         board.addView(card, ui.fillWithGap(18));
+    }
+
+    /** A colored chip with the honest call on a group: too early, beating the price, no edge, or losing. */
+    private View verdictBadgeRow(PaperBook.Group g) {
+        PaperBook.Verdict verdict = g.verdict();
+        int fg, bg;
+        switch (verdict) {
+            case EDGE: fg = Ui.YES; bg = Ui.YES_SOFT; break;
+            case LOSING: fg = Ui.NO; bg = Ui.NO_SOFT; break;
+            default: fg = Ui.MUTED; bg = Ui.SOFT;
+        }
+        String label = verdict == PaperBook.Verdict.TOO_EARLY
+                ? verdict.label + " (" + g.settled + "/" + PaperBook.MIN_SETTLED + ")" : verdict.label;
+        LinearLayout row = ui.row();
+        row.addView(ui.badge(label, fg, bg));
+        return row;
+    }
+
+    private PaperBook.Stats boardStats;
+    private long boardStatsAt;
+
+    /** A warning if this kind of pick, or its category, has been losing money on the scoreboard. */
+    private String scoreWarning(Scanner.Opportunity o) {
+        if (o.kind == Scanner.Kind.MOVER) return null;
+        if (boardStats == null || System.currentTimeMillis() - boardStatsAt > 60_000) {
+            boardStats = PaperBook.stats(PaperRunner.bets(this));
+            boardStatsAt = System.currentTimeMillis();
+        }
+        return PaperBook.warning(boardStats, PaperBook.kindKey(o), PaperBook.categoryOf(o));
     }
 
     private void betList(LinearLayout board, String title, List<JSONObject> bets, int limit) {

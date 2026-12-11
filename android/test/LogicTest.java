@@ -27,6 +27,9 @@ public final class LogicTest {
         parsesClaudeJson();
         aiPickNeedsEdge();
         weatherIsCalibrated();
+        scoreboardIsHonest();
+        nearSureSkipsStalePrices();
+        weatherLearnsCityBias();
         if (failures > 0) {
             System.out.println(failures + " check(s) failed");
             System.exit(1);
@@ -235,5 +238,79 @@ public final class LogicTest {
                 "Big model-market gap is flagged, not trusted (" + (pick == null ? "none" : pick.badge) + ")");
         check(chances.size() == 2, "Gas model gives a chance for every bracket");
         check(PaperBook.kindLabel(PaperBook.kindKey(pick)).startsWith("Gas price model"), "Gas picks score separately on the scoreboard");
+    }
+
+    /** A settled paper bet with a given cost, price-implied chance and outcome. */
+    private static JSONObject settledBet(String kind, String category, double implied, boolean won) throws Exception {
+        double cost = 10 * implied;
+        return new JSONObject().put("kind", kind).put("category", category).put("status", won ? "won" : "lost")
+                .put("cost", cost).put("payout", won ? 10.0 : 0.0).put("marketProb", implied).put("ourProb", implied + 0.1)
+                .put("side", "yes");
+    }
+
+    private static void scoreboardIsHonest() throws Exception {
+        List<JSONObject> few = new ArrayList<>();
+        for (int i = 0; i < 6; i++) few.add(settledBet("MODEL", "Climate and Weather", 0.5, true));
+        check(PaperBook.stats(few).total.verdict() == PaperBook.Verdict.TOO_EARLY,
+                "6 straight wins is still too early to call an edge");
+
+        List<JSONObject> lucky = new ArrayList<>();
+        for (int i = 0; i < 20; i++) lucky.add(settledBet("AI", "Politics", 0.5, i < 11));
+        PaperBook.Group luck = PaperBook.stats(lucky).total;
+        check(luck.verdict() == PaperBook.Verdict.NO_EDGE, "11 of 20 at 50¢ is within luck, not an edge (" + luck.verdict() + ")");
+
+        List<JSONObject> good = new ArrayList<>();
+        for (int i = 0; i < 20; i++) good.add(settledBet("AI", "Politics", 0.5, i < 16));
+        check(PaperBook.stats(good).total.verdict() == PaperBook.Verdict.EDGE, "16 of 20 at 50¢ beats the price");
+
+        List<JSONObject> mixed = new ArrayList<>(good);
+        for (int i = 0; i < 12; i++) mixed.add(settledBet("NEAR_SURE", "Sports", 0.9, i < 9));
+        PaperBook.Stats stats = PaperBook.stats(mixed);
+        check(stats.byKind.get("NEAR_SURE").verdict() == PaperBook.Verdict.LOSING, "9 of 12 at 90¢ loses money");
+        String warn = PaperBook.warning(stats, "NEAR_SURE", "Sports");
+        check(warn != null && warn.contains("losing on"), "Losing pick type gets a warning (" + warn + ")");
+        check(PaperBook.warning(stats, "AI", "Politics") == null, "Winning pick type gets no warning");
+        check(stats.total.brierOurs() >= 0 && stats.total.brierMarket() >= 0, "Accuracy scores are filled in");
+    }
+
+    private static void nearSureSkipsStalePrices() throws Exception {
+        JSONObject event = new JSONObject().put("event_ticker", "EV").put("title", "Thing").put("category", "Economics");
+        JSONObject fresh = market("OK", "0.92", "0.09", "86400");
+        check(Scanner.staleReason(fresh, true) == null, "Tight, traded market counts as live");
+        JSONObject wide = market("W", "0.92", "0.09", "86400").put("yes_bid_dollars", "0.80");
+        check(run("nearSure", event, wide, Instant.now(), 14).isEmpty(), "Skips a 92¢ favorite with a 12¢ bid-ask gap");
+        JSONObject quiet = market("Q", "0.92", "0.09", "86400").put("volume_24h", 0);
+        check(run("nearSure", event, quiet, Instant.now(), 14).isEmpty(), "Skips a favorite nobody traded today");
+        JSONObject off = market("O", "0.92", "0.09", "86400").put("last_price_dollars", "0.70");
+        String why = Scanner.staleReason(off, true);
+        check(why != null && why.contains("last trade") && run("nearSure", event, off, Instant.now(), 14).isEmpty(),
+                "Skips a favorite whose last trade was far from the quote (" + why + ")");
+        check(run("nearSure", event, fresh, Instant.now(), 14).size() == 1, "Still lists a live favorite");
+    }
+
+    private static void weatherLearnsCityBias() throws Exception {
+        java.time.LocalDate today = java.time.LocalDate.now(java.time.ZoneId.of("America/Denver"));
+        WeatherBias.Book book = new WeatherBias.Book();
+        JSONArray settled = new JSONArray();
+        java.time.format.DateTimeFormatter tickerFormat =
+                java.time.format.DateTimeFormatter.ofPattern("uuMMMdd", java.util.Locale.US);
+        for (int back = 1; back <= 10; back++) {
+            java.time.LocalDate day = today.minusDays(back);
+            book.recordForecast("KXHIGHDEN", day, 60.0); // we kept saying 60°F
+            String date = day.format(tickerFormat).toUpperCase(java.util.Locale.US);
+            settled.put(new JSONObject().put("ticker", "KXHIGHDEN-" + date + "-B57.5").put("result", "yes")
+                    .put("strike_type", "between").put("floor_strike", 57).put("cap_strike", 58));
+            settled.put(new JSONObject().put("ticker", "KXHIGHDEN-" + date + "-B59.5").put("result", "no")
+                    .put("strike_type", "between").put("floor_strike", 59).put("cap_strike", 60));
+        }
+        int learned = book.learn("KXHIGHDEN", settled, today);
+        WeatherBias.Correction fix = book.correction("KXHIGHDEN", today);
+        check(learned == 10 && fix.days == 10 && fix.shift < -1.2 && fix.shift > -2.5,
+                "Ten days of reading 2.5°F warm shifts Denver colder (" + learned + " days, " + fix.shift + ")");
+        check(book.learn("KXHIGHDEN", settled, today) == 0, "Doesn't count the same settled day twice");
+        WeatherBias.Book reloaded = WeatherBias.Book.parse(book.toString());
+        check(Math.abs(reloaded.correction("KXHIGHDEN", today).shift - fix.shift) < 1e-9, "Learned misses survive a save and reload");
+        check(new WeatherBias.Book().correction("KXHIGHDEN", today).shift == 0, "No history, no shift");
+        check(book.correction("KXHIGHNY", today).shift == 0, "One city's misses don't move another city");
     }
 }

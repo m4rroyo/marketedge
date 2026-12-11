@@ -120,7 +120,9 @@ final class PaperRunner {
             settings.includeWeather = prefs.getBoolean("scan.weather", true);
             settings.skip = Scanner.skipSet(prefs.getString("scan.skip", "Crypto"));
             loadGas(new Vault(prefs), settings);
+            loadWeatherBias(prefs);
             Scanner.Result result = Scanner.scan(client, settings, message -> {});
+            saveWeatherBias(prefs);
             List<Scanner.Opportunity> picks = new ArrayList<>(result.opportunities);
             for (JSONObject event : result.events) {
                 JSONArray markets = event.optJSONArray("markets");
@@ -143,6 +145,20 @@ final class PaperRunner {
         } catch (Exception ignored) {
             // No connection or Kalshi hiccup: try again next hour.
         }
+    }
+
+    /** Loads what the weather model has learned about each city's misses, once per app process. */
+    static void loadWeatherBias(SharedPreferences prefs) {
+        synchronized (WeatherBias.class) {
+            if (WeatherBias.loaded) return;
+            WeatherBias.shared = WeatherBias.Book.parse(prefs.getString("wx.bias", ""));
+            WeatherBias.loaded = true;
+        }
+    }
+
+    static void saveWeatherBias(SharedPreferences prefs) {
+        String stored = WeatherBias.shared.toString();
+        if (!stored.isEmpty()) prefs.edit().putString("wx.bias", stored).apply();
     }
 
     /** Fills in the weekly gas prices for the gas model, if there's a key for them. Never throws. */

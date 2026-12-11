@@ -28,6 +28,11 @@ final class KalshiClient {
         return get("/markets?status=open&limit=100&series_ticker=" + encode(series));
     }
 
+    /** Recently settled markets in a series, with their results. */
+    JSONObject settled(String series) throws Exception {
+        return get("/markets?status=settled&limit=200&series_ticker=" + encode(series));
+    }
+
     JSONObject events(String cursor) throws Exception {
         return get("/events?status=open&limit=100" + (cursor.isEmpty() ? "" : "&cursor=" + encode(cursor)));
     }

@@ -52,4 +52,13 @@ The logic checks in `android/test/LogicTest.java` run on a plain JDK with the `o
 
 - Fees use Kalshi's general taker formula (7% × price × (1 − price)), estimated on a 100-contract order. Some series differ.
 - "Free money" assumes you can fill every leg at the listed price. Check depth before buying.
-- The weather model is an uncalibrated ensemble count. The AI can be wrong. Treat everything as a lead.
+- The weather model learns each city's recent forecast misses from Kalshi settlements, but only from days the app forecast the day before, so it needs about a week of scans before it adjusts anything. The AI can be wrong. Treat everything as a lead.
+- The scoreboard won't call anything an edge until 10 bets of that kind have settled, and even then a win rate inside normal luck reads "No clear edge yet".
+
+## Credits
+
+Ideas (no code copied) borrowed from open-source projects:
+
+- Scoreboard verdicts that measure edge against the price paid and refuse thin samples: [ryanfrigo/kalshi-ai-trading-bot](https://github.com/ryanfrigo/kalshi-ai-trading-bot) (MIT).
+- Per-city weather bias correction from settled days: [AwpDemon/kalshi-weather-bot](https://github.com/AwpDemon/kalshi-weather-bot) (MIT) and [JHenzi/weatherbots](https://github.com/JHenzi/weatherbots).
+- Skipping stale and off-quote prices on favorites: [damianabrol/kalshi-calibration-study](https://github.com/damianabrol/kalshi-calibration-study).

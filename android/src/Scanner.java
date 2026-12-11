@@ -350,6 +350,7 @@ final class Scanner {
         for (boolean yes : new boolean[]{true, false}) {
             BigDecimal ask = KalshiClient.price(market, yes ? "yes_ask" : "no_ask");
             if (ask == null || ask.doubleValue() < 0.85 || ask.doubleValue() > 0.985) continue;
+            if (staleReason(market, yes) != null) continue;
             double cost = KalshiClient.allIn(ask).doubleValue();
             double gain = 1 - cost;
             if (gain / cost < 0.01) continue;
@@ -373,6 +374,38 @@ final class Scanner {
             o.score = gain / cost / days * 365;
             out.add(o);
         }
+    }
+
+    /** Widest gap between bid and ask we still trust as a real price for a favorite. */
+    static final double MAX_SPREAD = 0.05;
+
+    /**
+     * Why this side's price can't be trusted right now, or null if it looks live: no bid at all,
+     * a wide bid-ask gap, no trades in the last day, or a last trade far from today's quote.
+     * A favorite's ask can sit there for hours after the odds move, and nobody's buying it.
+     * Idea from damianabrol/kalshi-calibration-study: its biggest fake "edge" (80¢+ weather
+     * contracts winning less than priced) went away once stale and off-quote prices were dropped.
+     */
+    static String staleReason(JSONObject market, boolean yes) {
+        BigDecimal ask = KalshiClient.price(market, yes ? "yes_ask" : "no_ask");
+        BigDecimal bid = KalshiClient.price(market, yes ? "yes_bid" : "no_bid");
+        if (bid == null) {
+            BigDecimal otherAsk = KalshiClient.price(market, yes ? "no_ask" : "yes_ask");
+            if (otherAsk != null) bid = BigDecimal.ONE.subtract(otherAsk);
+        }
+        if (ask == null) return "no one is selling";
+        if (bid == null || bid.signum() <= 0) return "no one is bidding";
+        double spread = ask.doubleValue() - bid.doubleValue();
+        if (spread > MAX_SPREAD + 1e-9) return "the bid is " + cents(spread) + " under the ask";
+        if (KalshiClient.count(market, "volume_24h") < 1) return "nothing traded in the last day";
+        BigDecimal last = KalshiClient.anyPrice(market, "last_price");
+        if (last != null && last.signum() > 0) {
+            double side = yes ? last.doubleValue() : 1 - last.doubleValue();
+            if (side < bid.doubleValue() - 0.03 || side > ask.doubleValue() + 0.03) {
+                return "the last trade (" + cents(side) + ") is far from today's quote";
+            }
+        }
+        return null;
     }
 
     /** Big one-day swings often mean news. Worth a look, not a blind follow. */
