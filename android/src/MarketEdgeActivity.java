@@ -405,6 +405,40 @@ public final class MarketEdgeActivity extends Activity {
 
     private int closingLoadedDays = 0;
 
+    /** Day window and category chips for the scan, saved as you tap. */
+    private void scanOptions(LinearLayout target) {
+        target.removeAllViews();
+        target.addView(ui.strong("Closes within", 14, Ui.INK), ui.fillWithGap(6));
+        HorizontalScrollView dayScroll = new HorizontalScrollView(this);
+        dayScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout days = ui.row();
+        dayScroll.addView(days);
+        int chosen = preferences.getInt("scan.days", 14);
+        for (int d : new int[]{1, 3, 7, 14, 30}) {
+            days.addView(ui.chip(d == 1 ? "1 day" : d + " days", d == chosen, () -> {
+                preferences.edit().putInt("scan.days", d).apply();
+                scanOptions(target);
+            }));
+        }
+        target.addView(dayScroll, ui.fillWithGap(10));
+        target.addView(ui.strong("Categories (dark = scanned)", 14, Ui.INK), ui.fillWithGap(6));
+        HorizontalScrollView catScroll = new HorizontalScrollView(this);
+        catScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout cats = ui.row();
+        catScroll.addView(cats);
+        java.util.Set<String> skip = Scanner.skipSet(preferences.getString("scan.skip", "Crypto"));
+        for (String name : Scanner.CATEGORIES) {
+            String shortName = name.equals("Climate and Weather") ? "Weather" : name.equals("Science and Technology") ? "Sci & Tech" : name;
+            cats.addView(ui.chip(shortName, !skip.contains(name), () -> {
+                java.util.Set<String> now = Scanner.skipSet(preferences.getString("scan.skip", "Crypto"));
+                if (!now.remove(name)) now.add(name);
+                preferences.edit().putString("scan.skip", Scanner.skipString(now)).apply();
+                scanOptions(target);
+            }));
+        }
+        target.addView(catScroll, ui.fill());
+    }
+
     /** Every event with a market closing within the window that isn't loaded yet. */
     private List<JSONObject> closingEvents(List<JSONObject> have, int days) throws Exception {
         java.util.Set<String> known = new java.util.HashSet<>();
@@ -655,7 +689,7 @@ public final class MarketEdgeActivity extends Activity {
             card.addView(ui.headline(scanning ? "Scanning…" : "Find ways to make money", 20), ui.fillWithGap(6));
             card.addView(ui.text(scanning ? scanStatus : "Scan every open Kalshi market for locked-in profits, "
                     + "near-sure plays, model edges and big movers.", 14, Ui.MUTED), ui.fillWithGap(12));
-            if (!scanning) card.addView(ui.primaryButton("Scan all markets", Ui.ACCENT, () -> {
+            if (!scanning) card.addView(ui.primaryButton("Scan for edges", Ui.ACCENT, () -> {
                 startScan();
                 showTab(1);
             }), ui.fill());
@@ -1320,12 +1354,9 @@ public final class MarketEdgeActivity extends Activity {
             row.addView(ui.text("Scanned " + compact(lastScan.marketsChecked) + " markets at "
                     + DateTimeFormatter.ofPattern("h:mm a", Locale.US).withZone(ZoneId.systemDefault()).format(lastScan.finishedAt),
                     14, Ui.MUTED), ui.weight());
-            java.util.Set<String> skipped = Scanner.skipSet(preferences.getString("scan.skip", "Crypto"));
-            if (!skipped.isEmpty()) {
-                TextView skipLine = ui.text("Skipping " + String.join(", ", skipped) + " · change in Settings", 13, Ui.MUTED);
-                skipLine.setOnClickListener(v -> showTab(4));
-                status.addView(skipLine, ui.fillWithGap(6));
-            }
+            LinearLayout options = ui.column();
+            scanOptions(options);
+            status.addView(options, ui.fillWithGap(6));
             TextView again = ui.chip("Scan again", false, this::startScan);
             row.addView(again);
             status.addView(row, ui.fillWithGap(12));
@@ -1346,7 +1377,10 @@ public final class MarketEdgeActivity extends Activity {
                         + "•  Likely wins: heavy favorites that settle soon\n"
                         + "•  Movers: big swings worth researching\n\n"
                         + "With an Anthropic key, the AI can research any of them too.", 15, Ui.INK), ui.fillWithGap(14));
-                card.addView(ui.primaryButton("Scan all markets", Ui.ACCENT, this::startScan), ui.fill());
+                LinearLayout options = ui.column();
+                scanOptions(options);
+                card.addView(options, ui.fillWithGap(14));
+                card.addView(ui.primaryButton("Scan selected categories", Ui.ACCENT, this::startScan), ui.fill());
                 list.addView(card, ui.fill());
             }
             return;
@@ -2170,7 +2204,7 @@ public final class MarketEdgeActivity extends Activity {
         drawDays[0] = () -> {
             dayChips.removeAllViews();
             int chosen = preferences.getInt("scan.days", 14);
-            for (int days : new int[]{3, 7, 14, 30}) {
+            for (int days : new int[]{1, 3, 7, 14, 30}) {
                 dayChips.addView(ui.chip(days + " days", days == chosen, () -> {
                     preferences.edit().putInt("scan.days", days).apply();
                     drawDays[0].run();
