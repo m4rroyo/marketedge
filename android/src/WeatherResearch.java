@@ -11,7 +11,9 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -23,7 +25,8 @@ final class WeatherResearch {
         MIAMI("Miami", "CLIMIA", "KXHIGHMIA", "America/New_York", 25.796, -80.287),
         LOS_ANGELES("Los Angeles", "CLILAX", "KXHIGHLAX", "America/Los_Angeles", 33.942, -118.408),
         AUSTIN("Austin", "CLIAUS", "KXHIGHAUS", "America/Chicago", 30.194, -97.67),
-        DENVER("Denver", "CLIDEN", "KXHIGHDEN", "America/Denver", 39.856, -104.673);
+        DENVER("Denver", "CLIDEN", "KXHIGHDEN", "America/Denver", 39.856, -104.673),
+        PHILADELPHIA("Philadelphia", "CLIPHL", "KXHIGHPHIL", "America/New_York", 39.873, -75.227);
 
         final String label, station, series, zone;
         final double lat, lon;
@@ -51,32 +54,42 @@ final class WeatherResearch {
     private static final BigDecimal ONE = BigDecimal.ONE;
     private static final BigDecimal FEE_RATE = new BigDecimal("0.07");
 
+    /**
+     * A calibrated chance for one contract. The forecast high is centered on the
+     * National Weather Service forecast (blended with the GFS ensemble mean) and
+     * spread by the ensemble's own spread plus typical forecast error, so the model
+     * can't claim near-certainty from 31 runs that all share the same blind spots.
+     */
     static final class Estimate {
         final JSONObject market;
-        final int yes;
-        final int members;
+        final double probYes;
         final double low;
         final double high;
-        final double minimum;
-        final double maximum;
+        final double mean;
+        final double sigma;
+        final double nwsHigh;
+        final double ensembleMean;
+        final int members;
 
-        Estimate(JSONObject market, int yes, int members, double low, double high,
-                 double minimum, double maximum) {
+        Estimate(JSONObject market, double probYes, double low, double high, double mean, double sigma,
+                 double nwsHigh, double ensembleMean, int members) {
             this.market = market;
-            this.yes = yes;
-            this.members = members;
+            this.probYes = probYes;
             this.low = low;
             this.high = high;
-            this.minimum = minimum;
-            this.maximum = maximum;
+            this.mean = mean;
+            this.sigma = sigma;
+            this.nwsHigh = nwsHigh;
+            this.ensembleMean = ensembleMean;
+            this.members = members;
         }
 
         Estimate withMarket(JSONObject current) {
-            return new Estimate(current, yes, members, low, high, minimum, maximum);
+            return new Estimate(current, probYes, low, high, mean, sigma, nwsHigh, ensembleMean, members);
         }
 
         double probability(boolean buyYes) {
-            return (double) (buyYes ? yes : members - yes) / members;
+            return buyYes ? probYes : 1 - probYes;
         }
 
         double lower(boolean buyYes) { return buyYes ? low : 1 - high; }
@@ -94,6 +107,15 @@ final class WeatherResearch {
         boolean clearsStress(boolean buyYes) {
             BigDecimal cost = cost(buyYes);
             return cost != null && lower(buyYes) > cost.doubleValue();
+        }
+
+        /** One plain sentence on where the forecast sits. */
+        String explain() {
+            String center = String.format(Locale.US, "Forecast high about %.0f°F", mean);
+            String sources = Double.isNaN(nwsHigh)
+                    ? String.format(Locale.US, " (GFS ensemble average, %d runs)", members)
+                    : String.format(Locale.US, " (NWS says %.0f°F, GFS ensemble %.0f°F)", nwsHigh, ensembleMean);
+            return center + sources + String.format(Locale.US, ", typically off by ±%.0f°F.", sigma);
         }
     }
 
@@ -116,20 +138,46 @@ final class WeatherResearch {
                 + "&temperature_unit=fahrenheit&forecast_days=3&timezone=" + city.zone.replace("/", "%2F"));
     }
 
+    /** NWS daytime forecast highs by local date. Empty if weather.gov is unreachable. */
+    static Map<LocalDate, Double> nwsHighs(City city) {
+        Map<LocalDate, Double> highs = new HashMap<>();
+        try {
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Accept", "application/geo+json");
+            JSONObject point = Http.getJson("https://api.weather.gov/points/" + city.lat + "," + city.lon, headers);
+            String url = point.getJSONObject("properties").optString("forecast");
+            if (!url.startsWith("https://api.weather.gov/")) return highs;
+            JSONArray periods = Http.getJson(url, headers).getJSONObject("properties").getJSONArray("periods");
+            for (int i = 0; i < periods.length(); i++) {
+                JSONObject period = periods.getJSONObject(i);
+                if (!period.optBoolean("isDaytime")) continue;
+                double temp = period.optDouble("temperature", Double.NaN);
+                if ("C".equals(period.optString("temperatureUnit"))) temp = temp * 9 / 5 + 32;
+                String start = period.optString("startTime");
+                if (start.length() >= 10 && !Double.isNaN(temp)) highs.put(LocalDate.parse(start.substring(0, 10)), temp);
+            }
+        } catch (Exception ignored) {
+            // Fall back to the ensemble alone.
+        }
+        return highs;
+    }
+
     static Estimate fetchEstimate(JSONObject row) throws Exception {
         City city = cityFor(row);
-        return city == null ? null : estimate(row, fetch(city), LocalDate.now(ZoneId.of(city.zone)));
+        return city == null ? null
+                : estimate(row, fetch(city), nwsHighs(city), LocalDate.now(ZoneId.of(city.zone)));
     }
 
     static List<Estimate> scan(KalshiClient kalshi, City city) throws Exception {
         JSONArray contracts = kalshi.weather(city.series).getJSONArray("markets");
         JSONObject ensemble = fetch(city);
+        Map<LocalDate, Double> nws = nwsHighs(city);
         List<Estimate> estimates = new ArrayList<>();
         LocalDate today = LocalDate.now(ZoneId.of(city.zone));
         for (int i = 0; i < contracts.length(); i++) {
             JSONObject row = contracts.optJSONObject(i);
             if (row == null) continue;
-            Estimate result = estimate(row, ensemble, today);
+            Estimate result = estimate(row, ensemble, nws, today);
             if (result != null) estimates.add(result);
         }
         estimates.sort((a, b) -> Double.compare(b.expectedValue(b.bestSideIsYes()),
@@ -137,7 +185,7 @@ final class WeatherResearch {
         return estimates;
     }
 
-    static Estimate estimate(JSONObject row, JSONObject ensemble, LocalDate today) {
+    static Estimate estimate(JSONObject row, JSONObject ensemble, Map<LocalDate, Double> nws, LocalDate today) {
         City city = cityFor(row);
         if (city == null || !"binary".equals(row.optString("market_type"))
                 || !"active".equals(row.optString("status"))
@@ -175,8 +223,8 @@ final class WeatherResearch {
             if (day.toString().equals(dates.optString(i))) dayIndex = i;
         }
         if (dayIndex < 0) return null;
-        int count = 0, yes = 0, cooler = 0, warmer = 0;
-        double minimum = Double.POSITIVE_INFINITY, maximum = Double.NEGATIVE_INFINITY;
+        int count = 0;
+        double sum = 0, squares = 0;
         Iterator<String> fields = daily.keys();
         while (fields.hasNext()) {
             String key = fields.next();
@@ -186,21 +234,37 @@ final class WeatherResearch {
             double high = field == null ? Double.NaN : field.optDouble(dayIndex, Double.NaN);
             if (!Double.isFinite(high) || high < -100 || high > 155) continue;
             count++;
-            minimum = Math.min(minimum, high);
-            maximum = Math.max(maximum, high);
-            if (passes(high, threshold, cap, strike)) yes++;
-            if (passes(high - 1, threshold, cap, strike)) cooler++;
-            if (passes(high + 1, threshold, cap, strike)) warmer++;
+            sum += high;
+            squares += high * high;
         }
         if (count < 25) return null;
-        return new Estimate(row, yes, count, (double) Math.min(yes, Math.min(cooler, warmer)) / count,
-                (double) Math.max(yes, Math.max(cooler, warmer)) / count, minimum, maximum);
+        double ensembleMean = sum / count;
+        double spread = Math.sqrt(Math.max(0, squares / count - ensembleMean * ensembleMean));
+        Double official = nws == null ? null : nws.get(day);
+        double nwsHigh = official == null ? Double.NaN : official;
+        double mean = official == null ? ensembleMean : 0.65 * official + 0.35 * ensembleMean;
+        long lead = java.time.temporal.ChronoUnit.DAYS.between(today, day);
+        double typicalError = 2.3 + 0.6 * Math.max(0, lead - 1) + (official == null ? 0.7 : 0);
+        double sigma = Math.sqrt(spread * spread + typicalError * typicalError);
+        double center = chance(mean, sigma, threshold, cap, strike);
+        double colder = chance(mean - 1, sigma, threshold, cap, strike);
+        double warmer = chance(mean + 1, sigma, threshold, cap, strike);
+        return new Estimate(row, center, Math.min(center, Math.min(colder, warmer)),
+                Math.max(center, Math.max(colder, warmer)), mean, sigma, nwsHigh, ensembleMean, count);
     }
 
-    private static boolean passes(double high, int threshold, int cap, String strike) {
-        long rounded = Math.round(high);
-        if ("greater".equals(strike)) return rounded > threshold;
-        if ("less".equals(strike)) return rounded < threshold;
-        return rounded >= threshold && rounded <= cap;
+    /** Chance the reported whole-degree high meets the rule, for a normal forecast error. */
+    static double chance(double mean, double sigma, int threshold, int cap, String strike) {
+        if ("greater".equals(strike)) return 1 - normal((threshold + 0.5 - mean) / sigma);
+        if ("less".equals(strike)) return normal((threshold - 0.5 - mean) / sigma);
+        return normal((cap + 0.5 - mean) / sigma) - normal((threshold - 0.5 - mean) / sigma);
+    }
+
+    /** Standard normal CDF (Abramowitz and Stegun 7.1.26). */
+    static double normal(double z) {
+        double t = 1 / (1 + 0.3275911 * Math.abs(z) / Math.sqrt(2));
+        double erf = 1 - t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027
+                + t * 1.061405429)))) * Math.exp(-z * z / 2);
+        return z >= 0 ? (1 + erf) / 2 : (1 - erf) / 2;
     }
 }

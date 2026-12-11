@@ -1,15 +1,13 @@
 package com.marketedge.app;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.Comparator;
 import java.util.List;
 
@@ -34,6 +32,67 @@ final class KalshiClient {
         return get("/events?status=open&limit=100" + (cursor.isEmpty() ? "" : "&cursor=" + encode(cursor)));
     }
 
+    JSONObject eventsWithMarkets(String cursor, int limit) throws Exception {
+        return get("/events?status=open&with_nested_markets=true&limit=" + limit
+                + (cursor.isEmpty() ? "" : "&cursor=" + encode(cursor)));
+    }
+
+    /**
+     * Events with a market closing between two times that aren't in known yet, busiest first.
+     * The events list comes back in Kalshi's own order and runs to thousands of pages, so
+     * short-dated markets can be missed; the markets endpoint filters by close time directly.
+     * Stops at maxEvents, at the deadline, or when stop says so, and returns what it has.
+     */
+    List<JSONObject> eventsClosingBetween(Instant from, Instant to, Set<String> known, int maxPages, int maxEvents,
+                                          long deadline, java.util.function.BooleanSupplier stop,
+                                          Set<String> skip, Scanner.Progress progress) throws Exception {
+        boolean noCrypto = skip.contains("Crypto");
+        java.util.Map<String, Double> volume = new java.util.HashMap<>();
+        String cursor = "";
+        int seen = 0;
+        for (int page = 0; page < maxPages; page++) {
+            if (stop.getAsBoolean() || System.currentTimeMillis() > deadline) break;
+            JSONObject payload = get("/markets?limit=1000&mve_filter=exclude&min_close_ts=" + from.getEpochSecond()
+                    + "&max_close_ts=" + to.getEpochSecond() + (cursor.isEmpty() ? "" : "&cursor=" + encode(cursor)));
+            JSONArray rows = payload.optJSONArray("markets");
+            for (int i = 0; rows != null && i < rows.length(); i++) {
+                JSONObject market = rows.optJSONObject(i);
+                if (market == null || !Scanner.tradable(market)) continue;
+                seen++;
+                String event = market.optString("event_ticker");
+                if (event.isEmpty() || known.contains(event) || (noCrypto && Scanner.looksCrypto(event))) continue;
+                double v = count(market, "volume_24h") + count(market, "volume") * 0.05;
+                volume.put(event, volume.getOrDefault(event, 0.0) + v);
+            }
+            progress.update("Checked " + seen + " markets closing soon · " + volume.size() + " new events");
+            String next = payload.optString("cursor", "");
+            if (rows == null || rows.length() == 0 || next.isEmpty() || next.equals(cursor)) break;
+            cursor = next;
+        }
+        List<String> all = new ArrayList<>();
+        for (java.util.Map.Entry<String, Double> entry : volume.entrySet()) if (entry.getValue() > 0) all.add(entry.getKey());
+        all.sort((a, b) -> Double.compare(volume.get(b), volume.get(a)));
+        if (all.size() > maxEvents) all = new ArrayList<>(all.subList(0, maxEvents));
+        List<JSONObject> events = new ArrayList<>();
+        for (int i = 0; i < all.size(); i += 25) {
+            if (stop.getAsBoolean() || System.currentTimeMillis() > deadline) break;
+            List<String> batch = all.subList(i, Math.min(all.size(), i + 25));
+            try {
+                JSONObject payload = get("/events?with_nested_markets=true&limit=200&tickers=" + encode(String.join(",", batch)));
+                JSONArray rows = payload.optJSONArray("events");
+                for (int j = 0; rows != null && j < rows.length(); j++) {
+                    JSONObject event = rows.optJSONObject(j);
+                    if (event != null && !event.optString("event_ticker").isEmpty()
+                            && !skip.contains(event.optString("category"))) events.add(event);
+                }
+            } catch (Exception skipped) {
+                // One bad batch shouldn't sink the rest.
+            }
+            progress.update("Loading markets closing soon… " + events.size() + " of " + all.size() + " events");
+        }
+        return events;
+    }
+
     JSONObject event(String ticker) throws Exception {
         return get("/events/" + encode(ticker) + "?with_nested_markets=true").getJSONObject("event");
     }
@@ -55,28 +114,33 @@ final class KalshiClient {
     }
 
     static JSONObject jsonFrom(String address) throws Exception {
-        HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
-        connection.setConnectTimeout(10000);
-        connection.setReadTimeout(10000);
-        connection.setInstanceFollowRedirects(false);
-        connection.setRequestProperty("Accept", "application/json");
-        connection.setRequestProperty("User-Agent", "MarketEdge Android/0.3");
-        try {
-            int status = connection.getResponseCode();
-            if (status != 200) throw new IOException("Provider returned HTTP " + status);
-            try (InputStream input = connection.getInputStream();
-                 ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
-                byte[] buffer = new byte[8192];
-                int count;
-                while ((count = input.read(buffer)) != -1) {
-                    if (bytes.size() + count > 4_000_000) throw new IOException("Response too large");
-                    bytes.write(buffer, 0, count);
-                }
-                return new JSONObject(new String(bytes.toByteArray(), StandardCharsets.UTF_8));
-            }
-        } finally {
-            connection.disconnect();
-        }
+        return Http.getJson(address, null);
+    }
+
+    /** Reads a count such as volume, preferring the newer fixed-point "_fp" field. */
+    static double count(JSONObject row, String key) {
+        BigDecimal modern = decimal(row.optString(key + "_fp", ""));
+        if (modern != null) return modern.doubleValue();
+        BigDecimal legacy = decimal(row.optString(key, ""));
+        return legacy == null ? 0 : legacy.doubleValue();
+    }
+
+    /** Last traded or previous-day price in dollars, or null. */
+    static BigDecimal anyPrice(JSONObject row, String key) {
+        BigDecimal modern = decimal(row.optString(key + "_dollars", ""));
+        BigDecimal legacy = decimal(row.optString(key, ""));
+        BigDecimal value = modern != null ? modern : legacy == null ? null : legacy.movePointLeft(2);
+        return value != null && value.signum() >= 0 && value.compareTo(ONE) <= 0 ? value : null;
+    }
+
+    static BigDecimal fee(BigDecimal price, int contracts) {
+        return FEE_RATE.multiply(price).multiply(ONE.subtract(price)).multiply(BigDecimal.valueOf(contracts))
+                .setScale(2, RoundingMode.CEILING);
+    }
+
+    /** Price plus estimated taker fee per contract, assuming a 100-contract order. */
+    static BigDecimal allIn(BigDecimal price) {
+        return price.add(fee(price, 100).divide(BigDecimal.valueOf(100), 4, RoundingMode.CEILING));
     }
 
     static BigDecimal price(JSONObject row, String side) {
