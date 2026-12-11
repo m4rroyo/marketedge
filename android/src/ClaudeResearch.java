@@ -65,6 +65,11 @@ final class ClaudeResearch {
             + "\"summary\": \"...\", \"key_points\": [\"...\", \"...\"], \"sources\": [\"https://...\"]}";
 
     static Result research(String apiKey, String model, JSONObject market) throws Exception {
+        return research(apiKey, model, market, null);
+    }
+
+    /** context: official data the app already pulled (FRED/EIA/BLS), given to the AI as a starting point. */
+    static Result research(String apiKey, String model, JSONObject market, String context) throws Exception {
         String prompt = "Today is " + LocalDate.now() + ".\n\nMarket: " + market.optString("title")
                 + "\nOutcome being priced (YES): " + Scanner.label(market)
                 + "\nTicker: " + market.optString("ticker")
@@ -72,6 +77,9 @@ final class ClaudeResearch {
                 + "\nRules: " + market.optString("rules_primary") + " " + market.optString("rules_secondary")
                 + "\nCurrent prices: YES ask " + price(market, "yes_ask") + ", NO ask " + price(market, "no_ask")
                 + " (a price of 62¢ means the market gives about 62%).\n\n"
+                + (context == null || context.isEmpty() ? "" : context + "\nThese numbers come straight from the official "
+                + "source. Check whether anything newer has come out, and mind that Kalshi's settlement source may differ "
+                + "(for example AAA rather than EIA for gas).\n\n")
                 + "Research it and give your probability that this resolves YES.";
         JSONArray messages = new JSONArray().put(new JSONObject().put("role", "user").put("content", prompt));
         Map<String, String> headers = new HashMap<>();

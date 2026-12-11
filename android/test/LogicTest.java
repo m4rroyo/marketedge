@@ -18,6 +18,7 @@ public final class LogicTest {
     public static void main(String[] args) throws Exception {
         bundleNoLocksProfit();
         paperBookGrades();
+        gasModelPrices();
         bundleSkipsFairPrices();
         bundleYesNeedsCoverage();
         nearSureRanksBySettlement();
@@ -203,5 +204,36 @@ public final class LogicTest {
                 "Splits AI vs no-AI picks");
         check(stats.calibration[7].settled == 2, "80% picks land in the 70–80% calibration row");
         check(PaperBook.read(PaperBook.write(bets)).size() == 2, "Bets survive a save and reload");
+    }
+
+    private static void gasModelPrices() throws Exception {
+        List<String> dates = new ArrayList<>();
+        List<Double> values = new ArrayList<>();
+        java.time.LocalDate start = java.time.LocalDate.now(java.time.ZoneOffset.UTC).minusWeeks(11);
+        double[] prices = {3.02, 3.00, 3.03, 3.01, 2.99, 3.02, 3.00, 3.01, 3.03, 3.00, 3.02, 3.00};
+        for (int i = 0; i < prices.length; i++) {
+            dates.add(start.plusWeeks(i).toString());
+            values.add(prices[i]);
+        }
+        EconModel.Gas gas = EconModel.gas(dates, values);
+        check(gas != null && Math.abs(gas.latest - 3.00) < 1e-9 && gas.weeklyMove >= 0.025, "Gas model reads the latest price and weekly swing");
+        JSONObject far = market("KXAAAGASW-A", "0.50", "0.51", "604800").put("strike_type", "greater").put("floor_strike", 3.30)
+                .put("rules_primary", "If the AAA national average gas price is above $3.30...");
+        Double p = EconModel.chance(gas, far);
+        check(p != null && p < 0.02, "30¢ above today's price in a week is a long shot (" + p + ")");
+        JSONObject near = market("KXAAAGASW-B", "0.50", "0.51", "604800").put("strike_type", "greater").put("floor_strike", 3.00)
+                .put("rules_primary", "If the AAA national average gas price is above $3.00...");
+        Double coin = EconModel.chance(gas, near);
+        check(coin != null && coin > 0.35 && coin < 0.65, "At-the-money gas bracket is near a coin flip (" + coin + ")");
+        JSONObject event = new JSONObject().put("title", "Gas prices this week").put("event_ticker", "KXAAAGASW-26DEC15")
+                .put("category", "Economics").put("markets", new JSONArray().put(far).put(near));
+        List<Scanner.Opportunity> out = new ArrayList<>();
+        Map<String, Double> chances = new HashMap<>();
+        EconModel.gasPicks(java.util.Collections.singletonList(event), gas, out, chances);
+        Scanner.Opportunity pick = out.isEmpty() ? null : out.get(0);
+        check(pick != null && !pick.yes && pick.econ && pick.badge.equals("Check first"),
+                "Big model-market gap is flagged, not trusted (" + (pick == null ? "none" : pick.badge) + ")");
+        check(chances.size() == 2, "Gas model gives a chance for every bracket");
+        check(PaperBook.kindLabel(PaperBook.kindKey(pick)).startsWith("Gas price model"), "Gas picks score separately on the scoreboard");
     }
 }

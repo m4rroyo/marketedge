@@ -121,7 +121,9 @@ final class PaperBook {
     static String kindKey(Scanner.Opportunity o) {
         switch (o.kind) {
             case FREE_MONEY: return o.yes ? "FREE_YES" : "FREE_NO";
-            case MODEL: return o.badge != null && o.badge.startsWith("Check") ? "MODEL_FLAGGED" : "MODEL";
+            case MODEL:
+                String base = o.econ ? "GAS_MODEL" : "MODEL";
+                return o.badge != null && o.badge.startsWith("Check") ? base + "_FLAGGED" : base;
             default: return o.kind.name();
         }
     }
@@ -132,6 +134,8 @@ final class PaperBook {
             case "FREE_YES": return "Free money (YES sets)";
             case "MODEL": return "Weather model";
             case "MODEL_FLAGGED": return "Weather model, flagged \"check first\"";
+            case "GAS_MODEL": return "Gas price model";
+            case "GAS_MODEL_FLAGGED": return "Gas price model, flagged \"check first\"";
             case "AI": return "AI picks";
             case "NEAR_SURE": return "Near-sure favorites";
             case MANUAL: return "Your own picks";

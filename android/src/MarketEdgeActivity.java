@@ -93,6 +93,7 @@ public final class MarketEdgeActivity extends Activity {
     private String edgeFilter = "All";
     private final Map<String, WeatherResearch.Estimate> weather = new HashMap<>();
     private final Map<String, ClaudeResearch.Result> aiCache = new HashMap<>();
+    private final Map<String, Double> econ = new HashMap<>();
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -625,7 +626,8 @@ public final class MarketEdgeActivity extends Activity {
     private View oursLine(JSONObject market, double yes) {
         Double model = modelChance(market);
         if (model == null) return null;
-        String who = weather.containsKey(market.optString("ticker")) ? "Our forecast" : "The AI";
+        String who = weather.containsKey(market.optString("ticker")) || econ.containsKey(market.optString("ticker"))
+                ? "Our forecast" : "The AI";
         double gap = model - yes;
         String lean = Math.abs(gap) < 0.05 ? "agrees with the market" : gap > 0 ? "leans YES" : "leans NO";
         boolean far = Math.abs(gap) >= 0.05;
@@ -818,6 +820,7 @@ public final class MarketEdgeActivity extends Activity {
         String ticker = market.optString("ticker");
         WeatherResearch.Estimate estimate = weather.get(ticker);
         if (estimate != null) return estimate.probability(true);
+        if (econ.containsKey(ticker)) return econ.get(ticker);
         ClaudeResearch.Result research = research(ticker);
         return research == null ? null : research.probabilityYes;
     }
@@ -889,14 +892,16 @@ public final class MarketEdgeActivity extends Activity {
         double marketChance = chance(market);
         WeatherResearch.Estimate estimate = weather.get(ticker);
         ClaudeResearch.Result research = research(ticker);
-        Double model = estimate != null ? Double.valueOf(estimate.probability(true))
+        Double econYes = econ.get(ticker);
+        Double model = estimate != null ? Double.valueOf(estimate.probability(true)) : econYes != null ? econYes
                 : research != null ? Double.valueOf(research.probabilityYes) : null;
 
         LinearLayout boxes = ui.row();
         boxes.addView(numberBox("Kalshi traders say", pct(marketChance), false), ui.weight());
         View gap = new View(this);
         boxes.addView(gap, new LinearLayout.LayoutParams(ui.dp(10), 1));
-        boxes.addView(numberBox(estimate != null ? "Our forecast says" : research != null ? "The AI says" : "Our model says",
+        boxes.addView(numberBox(estimate != null ? "Our forecast says" : econYes != null ? "Our gas model says"
+                        : research != null ? "The AI says" : "Our model says",
                 model == null ? "—" : pct(model), true), ui.weight());
         holder.addView(boxes, ui.fillWithGap(4));
         holder.addView(ui.text("Chance that YES happens", 12.5f, Ui.MUTED), ui.fillWithGap(14));
@@ -1029,7 +1034,7 @@ public final class MarketEdgeActivity extends Activity {
                 ask.setText("Researching… this takes about a minute");
                 String key = vault.get(Vault.ANTHROPIC);
                 String model = preferences.getString("ai.model", ClaudeResearch.OPUS);
-                request(() -> ClaudeResearch.research(key, model, market), result -> {
+                request(() -> ClaudeResearch.research(key, model, market, econContext(market)), result -> {
                     saveResearch(market, result);
                     addAiOpportunity(market, result);
                     toast("Done. That lookup cost about " + cents(result.costDollars) + ".");
@@ -1186,6 +1191,28 @@ public final class MarketEdgeActivity extends Activity {
         return offers;
     }
 
+    /** Official numbers for the AI to read first, on econ markets. Runs off the main thread. */
+    private String econContext(JSONObject market) {
+        try {
+            EconData.Topic topic = EconData.topicFor(market, eventOf(market));
+            if (topic == null) return null;
+            if (!vault.has(Vault.FRED) && !vault.has(Vault.EIA) && !vault.has(Vault.BLS)) return null;
+            EconData.Series series = EconData.fetch(topic, vault);
+            StringBuilder text = new StringBuilder("Official data, " + topic.name + " (" + series.source + "), oldest to newest: ");
+            for (int i = 0; i < series.values.size(); i++) {
+                if (i > 0) text.append("; ");
+                text.append(series.dates.get(i)).append(" ").append(series.format(series.values.get(i)));
+            }
+            Double gasYes = econ.get(market.optString("ticker"));
+            if (gasYes != null) {
+                text.append(". Our statistical gas model gives YES about ").append(Math.round(gasYes * 100)).append("%.");
+            }
+            return text.toString();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     private void econSection(LinearLayout target, EconData.Topic topic) {
         if (!vault.has(Vault.FRED) && !vault.has(Vault.EIA) && !vault.has(Vault.BLS)) {
             target.addView(ui.text("Add a FRED, EIA or BLS key in Settings to see the official numbers behind this market.", 15, Ui.MUTED), ui.fillWithGap(10));
@@ -1240,12 +1267,14 @@ public final class MarketEdgeActivity extends Activity {
         activeScan = settings;
         background.submit(() -> {
             try {
+                PaperRunner.loadGas(vault, settings);
                 Scanner.Result result = Scanner.scan(client, settings, message -> main.post(() -> {
                     scanStatus = message;
                     if (scanListener != null) scanListener.run();
                 }));
                 main.post(() -> {
                     weather.putAll(result.weather);
+                    econ.putAll(result.econ);
                     for (JSONObject market : researchedMarkets(result)) {
                         Scanner.Opportunity pick = Scanner.fromResearch(market, research(market.optString("ticker")));
                         if (pick != null) result.opportunities.add(pick);
@@ -1656,7 +1685,7 @@ public final class MarketEdgeActivity extends Activity {
                     if (scanListener != null) scanListener.run();
                 });
                 try {
-                    ClaudeResearch.Result result = ClaudeResearch.research(key, model, o.market);
+                    ClaudeResearch.Result result = ClaudeResearch.research(key, model, o.market, econContext(o.market));
                     spent += result.costDollars;
                     main.post(() -> {
                         saveResearch(o.market, result);

@@ -49,6 +49,8 @@ final class Scanner {
         Instant close;
         double days;
         int sets;
+        /** Priced by the gas model rather than the weather model. */
+        boolean econ;
     }
 
     static final class Settings {
@@ -58,6 +60,9 @@ final class Scanner {
         volatile boolean stop;
         /** Kalshi categories to leave out, like "Crypto". */
         java.util.Set<String> skip = new java.util.HashSet<>();
+        /** Oldest-first weekly US gas prices from EIA/FRED, if the user has a key. */
+        List<String> gasDates;
+        List<Double> gasValues;
     }
 
     static final String[] CATEGORIES = {"Politics", "Elections", "Economics", "Financials", "Crypto", "Climate and Weather",
@@ -88,6 +93,8 @@ final class Scanner {
         final List<Opportunity> opportunities = new ArrayList<>();
         final List<JSONObject> events = new ArrayList<>();
         final Map<String, WeatherResearch.Estimate> weather = new HashMap<>();
+        /** Our YES chance from the econ models, by market ticker. */
+        final Map<String, Double> econ = new HashMap<>();
         int marketsChecked;
         Instant finishedAt;
     }
@@ -146,6 +153,10 @@ final class Scanner {
                 nearSure(event, market, now, settings.maxDays, found);
                 mover(event, market, found);
             }
+        }
+        if (settings.gasValues != null) {
+            progress.update("Running the gas price model…");
+            EconModel.gasPicks(result.events, EconModel.gas(settings.gasDates, settings.gasValues), found, result.econ);
         }
         if (settings.includeWeather && !settings.skip.contains("Climate and Weather")) {
             for (WeatherResearch.City city : WeatherResearch.City.values()) {

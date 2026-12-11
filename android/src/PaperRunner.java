@@ -119,6 +119,7 @@ final class PaperRunner {
             settings.maxDays = prefs.getInt("scan.days", 14);
             settings.includeWeather = prefs.getBoolean("scan.weather", true);
             settings.skip = Scanner.skipSet(prefs.getString("scan.skip", "Crypto"));
+            loadGas(new Vault(prefs), settings);
             Scanner.Result result = Scanner.scan(client, settings, message -> {});
             List<Scanner.Opportunity> picks = new ArrayList<>(result.opportunities);
             for (JSONObject event : result.events) {
@@ -141,6 +142,19 @@ final class PaperRunner {
             prefs.edit().putLong("paper.lastScan", System.currentTimeMillis()).apply();
         } catch (Exception ignored) {
             // No connection or Kalshi hiccup: try again next hour.
+        }
+    }
+
+    /** Fills in the weekly gas prices for the gas model, if there's a key for them. Never throws. */
+    static void loadGas(Vault vault, Scanner.Settings settings) {
+        try {
+            if (settings.skip.contains("Economics") && settings.skip.contains("Financials")) return;
+            if (!vault.has(Vault.EIA) && !vault.has(Vault.FRED)) return;
+            EconData.Series gas = EconData.fetch(EconData.Topic.GAS, vault);
+            settings.gasDates = gas.dates;
+            settings.gasValues = gas.values;
+        } catch (Exception ignored) {
+            // No gas model this run.
         }
     }
 
