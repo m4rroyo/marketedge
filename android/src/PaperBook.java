@@ -223,16 +223,96 @@ final class PaperBook {
         double returned;
         double impliedSum;
         double oursSum;
+        /** Squared misses of our odds and of the price paid, for Brier scores (lower is better). */
+        double brierOursSum;
+        double brierMarketSum;
         int open;
         double openStake;
 
         Group(String name) { this.name = name; }
+
+        double brierOurs() { return settled == 0 ? Double.NaN : brierOursSum / settled; }
+        double brierMarket() { return settled == 0 ? Double.NaN : brierMarketSum / settled; }
+
+        /** Win rate minus the chance the price implied, in points. Positive means we beat the price. */
+        double edgeVsPrice() { return settled == 0 ? Double.NaN : winRate() - implied(); }
+
+        /**
+         * The honest call on this group. Won't say "edge" on fewer than {@link #MIN_SETTLED} settled
+         * bets, and needs the win rate to beat the price by more than luck alone usually gives
+         * (one standard error). Losing money on a real sample is flagged, whatever the odds said.
+         * Idea from ryanfrigo/kalshi-ai-trading-bot (MIT): measure edge against the price paid, refuse thin samples.
+         */
+        Verdict verdict() {
+            if (settled < MIN_SETTLED) return Verdict.TOO_EARLY;
+            if (pnl() < -0.005) return Verdict.LOSING;
+            double p = Math.max(0.02, Math.min(0.98, implied()));
+            double luck = Math.sqrt(p * (1 - p) / settled);
+            return edgeVsPrice() > luck ? Verdict.EDGE : Verdict.NO_EDGE;
+        }
 
         double pnl() { return returned - staked; }
         double winRate() { return settled == 0 ? Double.NaN : wins / (double) settled; }
         double implied() { return settled == 0 ? Double.NaN : impliedSum / settled; }
         double ours() { return settled == 0 ? Double.NaN : oursSum / settled; }
         double roi() { return staked == 0 ? Double.NaN : pnl() / staked; }
+    }
+
+    static final int MIN_SETTLED = 10;
+
+    enum Verdict {
+        TOO_EARLY("Too early to tell"),
+        EDGE("Beating the price"),
+        NO_EDGE("No clear edge yet"),
+        LOSING("Losing money");
+
+        final String label;
+
+        Verdict(String label) { this.label = label; }
+    }
+
+    /** One plain line on where a group stands. */
+    static String verdictLine(Group g) {
+        switch (g.verdict()) {
+            case TOO_EARLY:
+                return "Too early to tell: " + g.settled + " of " + MIN_SETTLED + " settled bets needed.";
+            case LOSING:
+                return String.format(Locale.US, "Losing money: %s over %d settled bets. Treat these picks with suspicion.",
+                        signedMoney(g.pnl()), g.settled);
+            case EDGE:
+                return String.format(Locale.US, "Beating the price: won %.0f%% vs %.0f%% the price implied, over %d bets.",
+                        g.winRate() * 100, g.implied() * 100, g.settled);
+            default:
+                return String.format(Locale.US, "No clear edge yet: won %.0f%% vs %.0f%% the price implied. "
+                        + "That gap is within normal luck for %d bets.", g.winRate() * 100, g.implied() * 100, g.settled);
+        }
+    }
+
+    /**
+     * A warning for a new pick if its pick type or category has been losing money on the
+     * scoreboard, or null. Checks pick type first since that's the more specific signal.
+     */
+    static String warning(Stats stats, String kindKey, String category) {
+        Group kind = stats.byKind.get(kindKey);
+        if (kind != null && kind.verdict() == Verdict.LOSING) {
+            return "Your scoreboard is losing on " + kind.name + ": " + signedMoney(kind.pnl()) + " over "
+                    + kind.settled + " settled bets.";
+        }
+        Group cat = category == null ? null : stats.byCategory.get(category);
+        if (cat != null && cat.verdict() == Verdict.LOSING) {
+            return "Your scoreboard is losing on " + cat.name + " picks: " + signedMoney(cat.pnl()) + " over "
+                    + cat.settled + " settled bets.";
+        }
+        return null;
+    }
+
+    /** Category a scanner pick will be filed under on the scoreboard. */
+    static String categoryOf(Scanner.Opportunity o) {
+        return o.event != null ? o.event.optString("category", categoryGuess(o)) : categoryGuess(o);
+    }
+
+    private static String signedMoney(double value) {
+        return (value < 0 ? "-$" : "+$") + String.format(Locale.US, "%.2f", Math.abs(value));
     }
 
     static final class Stats {
@@ -276,8 +356,12 @@ final class PaperBook {
         if ("won".equals(bet.optString("status"))) g.wins++;
         g.staked += cost;
         g.returned += bet.optDouble("payout", 0);
-        g.impliedSum += bet.optDouble("marketProb", 0.5);
+        double implied = bet.optDouble("marketProb", 0.5);
+        double outcome = "won".equals(bet.optString("status")) ? 1 : 0;
+        g.impliedSum += implied;
         g.oursSum += ours;
+        g.brierOursSum += (ours - outcome) * (ours - outcome);
+        g.brierMarketSum += (implied - outcome) * (implied - outcome);
     }
 
     // ------------------------------------------------------------------ storage

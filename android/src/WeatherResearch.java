@@ -70,9 +70,17 @@ final class WeatherResearch {
         final double nwsHigh;
         final double ensembleMean;
         final int members;
+        /** °F added for this city's recent forecast misses, and how many settled days that's from. */
+        final double shift;
+        final int shiftDays;
 
         Estimate(JSONObject market, double probYes, double low, double high, double mean, double sigma,
                  double nwsHigh, double ensembleMean, int members) {
+            this(market, probYes, low, high, mean, sigma, nwsHigh, ensembleMean, members, 0, 0);
+        }
+
+        Estimate(JSONObject market, double probYes, double low, double high, double mean, double sigma,
+                 double nwsHigh, double ensembleMean, int members, double shift, int shiftDays) {
             this.market = market;
             this.probYes = probYes;
             this.low = low;
@@ -82,10 +90,12 @@ final class WeatherResearch {
             this.nwsHigh = nwsHigh;
             this.ensembleMean = ensembleMean;
             this.members = members;
+            this.shift = shift;
+            this.shiftDays = shiftDays;
         }
 
         Estimate withMarket(JSONObject current) {
-            return new Estimate(current, probYes, low, high, mean, sigma, nwsHigh, ensembleMean, members);
+            return new Estimate(current, probYes, low, high, mean, sigma, nwsHigh, ensembleMean, members, shift, shiftDays);
         }
 
         double probability(boolean buyYes) {
@@ -115,7 +125,11 @@ final class WeatherResearch {
             String sources = Double.isNaN(nwsHigh)
                     ? String.format(Locale.US, " (GFS ensemble average, %d runs)", members)
                     : String.format(Locale.US, " (NWS says %.0f°F, GFS ensemble %.0f°F)", nwsHigh, ensembleMean);
-            return center + sources + String.format(Locale.US, ", typically off by ±%.0f°F.", sigma);
+            String learned = shiftDays < WeatherBias.MIN_DAYS ? ""
+                    : Math.abs(shift) < 0.05 ? String.format(Locale.US, " No adjustment needed: forecasts here have been on target lately (%d settled days).", shiftDays)
+                    : String.format(Locale.US, " Includes a %+.1f°F fix because our forecasts here ran %s lately (%d settled days).",
+                    shift, shift > 0 ? "cold" : "warm", shiftDays);
+            return center + sources + String.format(Locale.US, ", typically off by ±%.0f°F.", sigma) + learned;
         }
     }
 
@@ -165,7 +179,7 @@ final class WeatherResearch {
     static Estimate fetchEstimate(JSONObject row) throws Exception {
         City city = cityFor(row);
         return city == null ? null
-                : estimate(row, fetch(city), nwsHighs(city), LocalDate.now(ZoneId.of(city.zone)));
+                : estimate(row, fetch(city), nwsHighs(city), LocalDate.now(ZoneId.of(city.zone)), WeatherBias.shared);
     }
 
     static List<Estimate> scan(KalshiClient kalshi, City city) throws Exception {
@@ -174,10 +188,16 @@ final class WeatherResearch {
         Map<LocalDate, Double> nws = nwsHighs(city);
         List<Estimate> estimates = new ArrayList<>();
         LocalDate today = LocalDate.now(ZoneId.of(city.zone));
+        WeatherBias.Book book = WeatherBias.shared;
+        try {
+            book.learn(city.series, kalshi.settled(city.series).optJSONArray("markets"), today);
+        } catch (Exception ignored) {
+            // No new settlements this time; use what we've learned so far.
+        }
         for (int i = 0; i < contracts.length(); i++) {
             JSONObject row = contracts.optJSONObject(i);
             if (row == null) continue;
-            Estimate result = estimate(row, ensemble, nws, today);
+            Estimate result = estimate(row, ensemble, nws, today, book);
             if (result != null) estimates.add(result);
         }
         estimates.sort((a, b) -> Double.compare(b.expectedValue(b.bestSideIsYes()),
@@ -186,6 +206,12 @@ final class WeatherResearch {
     }
 
     static Estimate estimate(JSONObject row, JSONObject ensemble, Map<LocalDate, Double> nws, LocalDate today) {
+        return estimate(row, ensemble, nws, today, null);
+    }
+
+    /** Same, nudged by what {@code book} has learned about this city's misses (and saving today's forecast to it). */
+    static Estimate estimate(JSONObject row, JSONObject ensemble, Map<LocalDate, Double> nws, LocalDate today,
+                             WeatherBias.Book book) {
         City city = cityFor(row);
         if (city == null || !"binary".equals(row.optString("market_type"))
                 || !"active".equals(row.optString("status"))
@@ -242,15 +268,24 @@ final class WeatherResearch {
         double spread = Math.sqrt(Math.max(0, squares / count - ensembleMean * ensembleMean));
         Double official = nws == null ? null : nws.get(day);
         double nwsHigh = official == null ? Double.NaN : official;
-        double mean = official == null ? ensembleMean : 0.65 * official + 0.35 * ensembleMean;
+        double raw = official == null ? ensembleMean : 0.65 * official + 0.35 * ensembleMean;
         long lead = java.time.temporal.ChronoUnit.DAYS.between(today, day);
         double typicalError = 2.3 + 0.6 * Math.max(0, lead - 1) + (official == null ? 0.7 : 0);
+        WeatherBias.Correction fix = WeatherBias.Correction.NONE;
+        if (book != null) {
+            if (lead <= 2) book.recordForecast(city.series, day, raw);
+            fix = book.correction(city.series, today);
+            // Real misses bigger than our built-in guess? Trust the misses.
+            if (Double.isFinite(fix.spread)) typicalError = Math.max(typicalError, fix.spread);
+        }
+        double mean = raw + fix.shift;
         double sigma = Math.sqrt(spread * spread + typicalError * typicalError);
         double center = chance(mean, sigma, threshold, cap, strike);
         double colder = chance(mean - 1, sigma, threshold, cap, strike);
         double warmer = chance(mean + 1, sigma, threshold, cap, strike);
         return new Estimate(row, center, Math.min(center, Math.min(colder, warmer)),
-                Math.max(center, Math.max(colder, warmer)), mean, sigma, nwsHigh, ensembleMean, count);
+                Math.max(center, Math.max(colder, warmer)), mean, sigma, nwsHigh, ensembleMean, count,
+                fix.shift, fix.days);
     }
 
     /** Chance the reported whole-degree high meets the rule, for a normal forecast error. */
