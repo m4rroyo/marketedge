@@ -173,6 +173,7 @@ final class Scanner {
                 }
             }
         }
+        backFavorites(found, result.weather, result.econ);
         verifyBundles(client, found, progress);
         result.opportunities.addAll(rank(found));
         result.finishedAt = Instant.now();
@@ -376,6 +377,68 @@ final class Scanner {
         }
     }
 
+    /** A side priced at least this high is a favorite: small win, big loss. */
+    static final double FAVORITE = 0.80;
+    /**
+     * How many points our own chance must beat a favorite's all-in price (fee included) by.
+     * A 90¢ favorite wins 10¢ and loses 90¢, so being a few points too hopeful turns it into a
+     * loser fast. The first scoreboard: favorites won 82% when the prices needed 85%.
+     */
+    static final double FAVORITE_EDGE = 0.04;
+
+    /** Extra chance over the all-in price a pick needs: more for favorites, whose losses are lopsided. */
+    static double edgeNeeded(double price, double usual) {
+        return price >= FAVORITE ? Math.max(usual, FAVORITE_EDGE) : usual;
+    }
+
+    /**
+     * A favorite's price alone isn't an edge. Keeps it as a pick only if the weather or gas model
+     * says it wins clearly more often than the price needs; otherwise it stays on the list as a
+     * lead to research, and it isn't paper-bet.
+     */
+    static void backFavorites(List<Opportunity> found, Map<String, WeatherResearch.Estimate> weather,
+                              Map<String, Double> econ) {
+        for (Opportunity o : found) {
+            if (o.kind != Kind.NEAR_SURE || o.market == null) continue;
+            String ticker = o.market.optString("ticker");
+            WeatherResearch.Estimate estimate = weather == null ? null : weather.get(ticker);
+            Double econYes = econ == null ? null : econ.get(ticker);
+            if (estimate != null) {
+                back(o, estimate.probability(o.yes), "Weather model", estimate.clearsStress(o.yes));
+            } else if (econYes != null) {
+                back(o, o.yes ? econYes : 1 - econYes, "Gas model", true);
+            } else {
+                back(o, Double.NaN, null, false);
+            }
+        }
+    }
+
+    private static void back(Opportunity o, double ours, String source, boolean steady) {
+        BigDecimal ask = KalshiClient.price(o.market, o.yes ? "yes_ask" : "no_ask");
+        if (ask == null) return;
+        double cost = KalshiClient.allIn(ask).doubleValue();
+        double need = Math.min(0.995, cost + FAVORITE_EDGE);
+        if (Double.isFinite(ours) && steady && ours >= need) {
+            o.modelChance = ours;
+            o.profitPerContract = ours - cost;
+            o.confidence = source + " says " + percent(ours) + ", needs " + percent(need);
+            o.why += " " + source + " puts it at " + percent(ours) + ", clearing the " + percent(need)
+                    + " bar (the " + cents(cost) + " all-in price plus " + Math.round(FAVORITE_EDGE * 100) + " points).";
+            o.score += 2000;
+            return;
+        }
+        double losses = cost / Math.max(0.001, 1 - cost);
+        o.modelChance = Double.NaN;
+        o.badge = "No edge yet";
+        o.confidence = Double.isFinite(ours) ? source + " says " + percent(ours) + ", needs " + percent(need)
+                : "Price only. Needs a second opinion";
+        o.why += " The price alone isn't an edge: favorites tend to win about as often as their price says, and here one "
+                + "loss wipes out about " + Math.round(losses) + " wins. It only counts as a pick if our model or the AI "
+                + "says it wins at least " + percent(need) + " (the all-in price plus " + Math.round(FAVORITE_EDGE * 100)
+                + " points). Not paper-bet until then.";
+        o.score = Math.min(o.score, 999) / 1000;
+    }
+
     /** Widest gap between bid and ask we still trust as a real price for a favorite. */
     static final double MAX_SPREAD = 0.05;
 
@@ -435,9 +498,14 @@ final class Scanner {
     private static Opportunity fromWeather(WeatherResearch.Estimate estimate, WeatherResearch.City city) {
         boolean yes = estimate.bestSideIsYes();
         if (!estimate.clearsStress(yes) && estimate.clearsStress(!yes)) yes = !yes;
+        if (!weatherAllowed(estimate, yes)) {
+            if (!weatherAllowed(estimate, !yes)) return null;
+            yes = !yes;
+        }
         double ev = estimate.expectedValue(yes);
-        if (ev < 0.02) return null;
-        BigDecimal ask = KalshiClient.price(estimate.market, yes ? "yes_ask" : "no_ask");
+        BigDecimal sideAsk = KalshiClient.price(estimate.market, yes ? "yes_ask" : "no_ask");
+        if (sideAsk == null || ev < edgeNeeded(sideAsk.doubleValue(), 0.02)) return null;
+        BigDecimal ask = sideAsk;
         Opportunity o = new Opportunity();
         o.kind = Kind.MODEL;
         o.market = estimate.market;
@@ -460,6 +528,17 @@ final class Scanner {
         return o;
     }
 
+    /**
+     * Long shots are paused while a city is still learning its forecast misses, and after that
+     * they must survive a 1°F forecast miss.
+     */
+    static boolean weatherAllowed(WeatherResearch.Estimate estimate, boolean yes) {
+        BigDecimal ask = KalshiClient.price(estimate.market, yes ? "yes_ask" : "no_ask");
+        if (ask == null) return false;
+        if (ask.doubleValue() >= WeatherResearch.LONG_SHOT) return true;
+        return !estimate.longShotPaused(yes) && estimate.clearsStress(yes);
+    }
+
     static Opportunity fromResearch(JSONObject market, ClaudeResearch.Result research) {
         if (research == null || !tradable(market)) return null;
         double p = research.probabilityYes;
@@ -469,7 +548,8 @@ final class Scanner {
         double noEdge = noAsk == null ? -1 : (1 - p) - KalshiClient.allIn(noAsk).doubleValue();
         boolean yes = yesEdge >= noEdge;
         double edge = Math.max(yesEdge, noEdge);
-        if (edge < 0.03) return null;
+        BigDecimal sideAsk = yes ? yesAsk : noAsk;
+        if (sideAsk == null || edge < edgeNeeded(sideAsk.doubleValue(), 0.03)) return null;
         Opportunity o = new Opportunity();
         o.kind = Kind.AI;
         o.market = market;

@@ -30,6 +30,8 @@ public final class LogicTest {
         scoreboardIsHonest();
         nearSureSkipsStalePrices();
         weatherLearnsCityBias();
+        weatherLongShotsWaitForData();
+        favoritesNeedASecondOpinion();
         if (failures > 0) {
             System.out.println(failures + " check(s) failed");
             System.exit(1);
@@ -312,5 +314,54 @@ public final class LogicTest {
         check(Math.abs(reloaded.correction("KXHIGHDEN", today).shift - fix.shift) < 1e-9, "Learned misses survive a save and reload");
         check(new WeatherBias.Book().correction("KXHIGHDEN", today).shift == 0, "No history, no shift");
         check(book.correction("KXHIGHNY", today).shift == 0, "One city's misses don't move another city");
+    }
+
+    private static WeatherResearch.Estimate est(JSONObject market, double p, double low, double high, int days) {
+        return new WeatherResearch.Estimate(market, p, low, high, 60, 3, 60, 60, 31, 0, days);
+    }
+
+    private static void weatherLongShotsWaitForData() throws Exception {
+        JSONObject longShot = market("KXHIGHDEN-LS", "0.10", "0.91", "86400");
+        WeatherResearch.Estimate learning = est(longShot, 0.25, 0.20, 0.30, 3);
+        check(!Scanner.weatherAllowed(learning, true), "Weather long shot is paused while the city has 3 settled days");
+        WeatherResearch.Estimate trusted = est(longShot, 0.25, 0.20, 0.30, 20);
+        check(Scanner.weatherAllowed(trusted, true), "Weather long shot comes back after 20 settled days");
+        WeatherResearch.Estimate shaky = est(longShot, 0.25, 0.08, 0.30, 20);
+        check(!Scanner.weatherAllowed(shaky, true), "Even then, a long shot must survive a 1°F miss");
+        check(Scanner.weatherAllowed(learning, false), "The favorite side of a learning city is still allowed");
+        check(Math.abs(WeatherResearch.marketYes(longShot) - 0.095) < 1e-9, "Market chance is the bid/ask middle");
+    }
+
+    private static void favoritesNeedASecondOpinion() throws Exception {
+        JSONObject event = new JSONObject().put("event_ticker", "EV").put("title", "Game").put("category", "Sports");
+        JSONObject fav = market("FAV", "0.88", "0.13", "86400");
+        List<Scanner.Opportunity> found = run("nearSure", event, fav, Instant.now(), 14);
+        Scanner.backFavorites(found, new java.util.HashMap<>(), new java.util.HashMap<>());
+        Scanner.Opportunity lead = found.isEmpty() ? null : found.get(0);
+        check(lead != null && Double.isNaN(lead.modelChance) && "No edge yet".equals(lead.badge),
+                "Favorite with only its price is a lead, not a pick");
+        check(lead != null && PaperBook.fromOpportunity(lead, 10, null, 1000) == null, "Price-only favorite isn't paper-bet");
+
+        java.util.Map<String, WeatherResearch.Estimate> weather = new java.util.HashMap<>();
+        weather.put("FAV", est(fav, 0.97, 0.95, 0.98, 20));
+        found = run("nearSure", event, fav, Instant.now(), 14);
+        Scanner.backFavorites(found, weather, new java.util.HashMap<>());
+        Scanner.Opportunity backed = found.get(0);
+        JSONObject bet = PaperBook.fromOpportunity(backed, 10, null, 1000);
+        check(!Double.isNaN(backed.modelChance) && bet != null && "NEAR_SURE_BACKED".equals(bet.optString("kind")),
+                "Model at 97% vs an 88¢ favorite is a pick, logged separately");
+
+        weather.put("FAV", est(fav, 0.91, 0.89, 0.93, 20));
+        found = run("nearSure", event, fav, Instant.now(), 14);
+        Scanner.backFavorites(found, weather, new java.util.HashMap<>());
+        check(Double.isNaN(found.get(0).modelChance), "Model at 91% isn't enough for an 88¢ favorite (needs ~93%)");
+
+        ClaudeResearch.Result ai = new ClaudeResearch.Result();
+        ai.probabilityYes = 0.92;
+        ai.confidence = "high";
+        ai.summary = "Likely.";
+        check(Scanner.fromResearch(fav.put("title", "Game"), ai) == null, "AI at 92% vs 88¢ favorite: not enough edge");
+        ai.probabilityYes = 0.97;
+        check(Scanner.fromResearch(fav, ai) != null, "AI at 97% vs 88¢ favorite: pick");
     }
 }

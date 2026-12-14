@@ -55,6 +55,21 @@ final class WeatherResearch {
     private static final BigDecimal FEE_RATE = new BigDecimal("0.07");
 
     /**
+     * Settled days a city needs before we let the model's own number carry more weight than the
+     * market's, and before it may bet on long shots again. Two weeks of real misses.
+     */
+    static final int TRUST_DAYS = 14;
+    /** How much of our chance is the model's (the rest is the market price) while a city is still learning. */
+    static final double LEARNING_WEIGHT = 0.5;
+    /** Same, once the city has TRUST_DAYS settled days. */
+    static final double TRUSTED_WEIGHT = 0.75;
+    /**
+     * A side cheaper than this is a long shot: you're betting on the less likely outcome.
+     * The first scoreboard showed the model badly overrating these (it said 10-40% and won 0 of 35).
+     */
+    static final double LONG_SHOT = 0.50;
+
+    /**
      * A calibrated chance for one contract. The forecast high is centered on the
      * National Weather Service forecast (blended with the GFS ensemble mean) and
      * spread by the ensemble's own spread plus typical forecast error, so the model
@@ -114,6 +129,15 @@ final class WeatherResearch {
 
         boolean bestSideIsYes() { return expectedValue(true) >= expectedValue(false); }
 
+        /** True while this city has too few settled days for us to trust the model much. */
+        boolean learning() { return shiftDays < TRUST_DAYS; }
+
+        /** Long shots are off until the city has TRUST_DAYS settled days. */
+        boolean longShotPaused(boolean buyYes) {
+            BigDecimal ask = KalshiClient.price(market, buyYes ? "yes_ask" : "no_ask");
+            return ask != null && ask.doubleValue() < LONG_SHOT && learning();
+        }
+
         boolean clearsStress(boolean buyYes) {
             BigDecimal cost = cost(buyYes);
             return cost != null && lower(buyYes) > cost.doubleValue();
@@ -129,7 +153,10 @@ final class WeatherResearch {
                     : Math.abs(shift) < 0.05 ? String.format(Locale.US, " No adjustment needed: forecasts here have been on target lately (%d settled days).", shiftDays)
                     : String.format(Locale.US, " Includes a %+.1f°F fix because our forecasts here ran %s lately (%d settled days).",
                     shift, shift > 0 ? "cold" : "warm", shiftDays);
-            return center + sources + String.format(Locale.US, ", typically off by ±%.0f°F.", sigma) + learned;
+            String blend = learning()
+                    ? String.format(Locale.US, " Still learning this city (%d of %d settled days), so the odds below are half model, half market price.", shiftDays, TRUST_DAYS)
+                    : " The odds below are three-quarters model, one-quarter market price.";
+            return center + sources + String.format(Locale.US, ", typically off by ±%.0f°F.", sigma) + learned + blend;
         }
     }
 
@@ -283,9 +310,35 @@ final class WeatherResearch {
         double center = chance(mean, sigma, threshold, cap, strike);
         double colder = chance(mean - 1, sigma, threshold, cap, strike);
         double warmer = chance(mean + 1, sigma, threshold, cap, strike);
-        return new Estimate(row, center, Math.min(center, Math.min(colder, warmer)),
-                Math.max(center, Math.max(colder, warmer)), mean, sigma, nwsHigh, ensembleMean, count,
-                fix.shift, fix.days);
+        double low = Math.min(center, Math.min(colder, warmer));
+        double high = Math.max(center, Math.max(colder, warmer));
+        // Lean on the market until the model has a track record here: it has been overconfident.
+        double market = marketYes(row);
+        if (Double.isFinite(market)) {
+            double w = fix.days >= TRUST_DAYS ? TRUSTED_WEIGHT : LEARNING_WEIGHT;
+            center = w * center + (1 - w) * market;
+            low = w * low + (1 - w) * market;
+            high = w * high + (1 - w) * market;
+        }
+        return new Estimate(row, center, low, high, mean, sigma, nwsHigh, ensembleMean, count, fix.shift, fix.days);
+    }
+
+    /** The market's YES chance: middle of the bid and ask, or whatever price there is. NaN if none. */
+    static double marketYes(JSONObject market) {
+        BigDecimal bid = KalshiClient.price(market, "yes_bid");
+        BigDecimal ask = KalshiClient.price(market, "yes_ask");
+        if (ask == null) {
+            BigDecimal noBid = KalshiClient.price(market, "no_bid");
+            if (noBid != null) ask = BigDecimal.ONE.subtract(noBid);
+        }
+        if (bid == null) {
+            BigDecimal noAsk = KalshiClient.price(market, "no_ask");
+            if (noAsk != null) bid = BigDecimal.ONE.subtract(noAsk);
+        }
+        if (bid != null && ask != null && bid.signum() > 0) return (bid.doubleValue() + ask.doubleValue()) / 2;
+        if (ask != null) return ask.doubleValue();
+        BigDecimal last = KalshiClient.anyPrice(market, "last_price");
+        return last == null || last.signum() <= 0 ? Double.NaN : last.doubleValue();
     }
 
     /** Chance the reported whole-degree high meets the rule, for a normal forecast error. */
