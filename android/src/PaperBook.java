@@ -24,6 +24,8 @@ final class PaperBook {
     static JSONObject fromOpportunity(Scanner.Opportunity o, double stake, Double aiYes, long now) {
         try {
             if (o.kind == Scanner.Kind.MOVER) return null;
+            // A favorite with nothing but its price behind it is a lead, not a bet.
+            if (o.kind == Scanner.Kind.NEAR_SURE && Double.isNaN(o.modelChance)) return null;
             JSONObject bet = base(o.yes, now);
             JSONArray legs = new JSONArray();
             double perUnit;
@@ -124,6 +126,7 @@ final class PaperBook {
             case MODEL:
                 String base = o.econ ? "GAS_MODEL" : "MODEL";
                 return o.badge != null && o.badge.startsWith("Check") ? base + "_FLAGGED" : base;
+            case NEAR_SURE: return Double.isNaN(o.modelChance) ? "NEAR_SURE" : "NEAR_SURE_BACKED";
             default: return o.kind.name();
         }
     }
@@ -138,6 +141,7 @@ final class PaperBook {
             case "GAS_MODEL_FLAGGED": return "Gas price model, flagged \"check first\"";
             case "AI": return "AI picks";
             case "NEAR_SURE": return "Near-sure favorites";
+            case "NEAR_SURE_BACKED": return "Near-sure, model-backed";
             case MANUAL: return "Your own picks";
             default: return key;
         }

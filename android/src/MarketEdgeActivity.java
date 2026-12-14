@@ -988,7 +988,12 @@ public final class MarketEdgeActivity extends Activity {
             double ev = estimate.expectedValue(yes);
             BigDecimal sideAsk = KalshiClient.price(market, yes ? "yes_ask" : "no_ask");
             boolean suspicious = sideAsk != null && Math.abs(estimate.probability(yes) - sideAsk.doubleValue()) > 0.30;
-            if (suspicious && ev > 0) {
+            if (estimate.longShotPaused(yes) && ev > 0) {
+                title = "Pass for now";
+                detail = estimate.explain() + " " + (yes ? "YES" : "NO") + " is a long shot here, and the model has been "
+                        + "too hopeful on long shots. They're paused until it has " + WeatherResearch.TRUST_DAYS
+                        + " settled days for this city.";
+            } else if (suspicious && ev > 0) {
                 title = "Check first";
                 detail = estimate.explain() + " That's far from the market's " + pct(sideAsk.doubleValue())
                         + ". A gap this big usually means traders know something the model doesn't. Ask the AI before betting.";
