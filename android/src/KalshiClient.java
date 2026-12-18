@@ -51,7 +51,7 @@ final class KalshiClient {
     List<JSONObject> eventsClosingBetween(Instant from, Instant to, Set<String> known, int maxPages, int maxEvents,
                                           long deadline, java.util.function.BooleanSupplier stop,
                                           Set<String> skip, Scanner.Progress progress) throws Exception {
-        boolean noCrypto = skip.contains("Crypto");
+        boolean noCrypto = true;
         java.util.Map<String, Double> volume = new java.util.HashMap<>();
         String cursor = "";
         int seen = 0;
@@ -87,7 +87,7 @@ final class KalshiClient {
                 JSONArray rows = payload.optJSONArray("events");
                 for (int j = 0; rows != null && j < rows.length(); j++) {
                     JSONObject event = rows.optJSONObject(j);
-                    if (event != null && !event.optString("event_ticker").isEmpty()
+                    if (Scanner.eligibleEvent(event) && !event.optString("event_ticker").isEmpty()
                             && !skip.contains(event.optString("category"))) events.add(event);
                 }
             } catch (Exception skipped) {

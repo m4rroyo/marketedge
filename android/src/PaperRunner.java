@@ -34,7 +34,7 @@ final class PaperRunner {
     }
 
     static double stake(Context context) {
-        return prefs(context).getFloat("paper.stake", 10f);
+        return prefs(context).getFloat("paper.stake", 20f);
     }
 
     /** The AI's saved YES chance for a market, if it was researched in the last 3 days. */
@@ -60,6 +60,9 @@ final class PaperRunner {
             long now = System.currentTimeMillis();
             int added = 0;
             for (Scanner.Opportunity o : picks) {
+                if (o.kind == Scanner.Kind.FREE_MONEY) {
+                    if (o.sets <= 0 || o.legs == null || o.legs.stream().anyMatch(m -> !Scanner.tradable(m))) continue;
+                } else if (!Scanner.current(o) || o.verifiedQuantity <= 0 || o.verifiedCost > stake) continue;
                 Double ai = o.market == null ? null : aiYes(prefs, o.market.optString("ticker"));
                 JSONObject bet = PaperBook.fromOpportunity(o, stake, ai, now);
                 if (bet == null || PaperBook.alreadyOpen(bets, bet)) continue;
@@ -116,7 +119,9 @@ final class PaperRunner {
         if (System.currentTimeMillis() - last < 110 * 60_000L) return;
         try {
             Scanner.Settings settings = new Scanner.Settings();
-            settings.maxDays = prefs.getInt("scan.days", 14);
+            settings.maxDays = Math.min(7, prefs.getInt("scan.days", 7));
+            settings.budget = stake(context);
+            settings.feed = prefs.getString("weekly.feed", "");
             settings.includeWeather = prefs.getBoolean("scan.weather", true);
             settings.skip = Scanner.skipSet(prefs.getString("scan.skip", "Crypto"));
             loadGas(new Vault(prefs), settings);
@@ -124,22 +129,6 @@ final class PaperRunner {
             Scanner.Result result = Scanner.scan(client, settings, message -> {});
             saveWeatherBias(prefs);
             List<Scanner.Opportunity> picks = new ArrayList<>(result.opportunities);
-            for (JSONObject event : result.events) {
-                JSONArray markets = event.optJSONArray("markets");
-                for (int i = 0; markets != null && i < markets.length(); i++) {
-                    JSONObject market = markets.optJSONObject(i);
-                    if (market == null || aiYes(prefs, market.optString("ticker")) == null) continue;
-                    try {
-                        ClaudeResearch.Result research = ClaudeResearch.Result.fromJson(
-                                new JSONObject(prefs.getString("ai." + market.optString("ticker"), "{}")));
-                        Scanner.Opportunity pick = Scanner.fromResearch(market, research);
-                        if (pick != null) {
-                            pick.event = event;
-                            picks.add(pick);
-                        }
-                    } catch (Exception ignored) { /* skip */ }
-                }
-            }
             logPicks(context, picks);
             prefs.edit().putLong("paper.lastScan", System.currentTimeMillis()).apply();
         } catch (Exception ignored) {

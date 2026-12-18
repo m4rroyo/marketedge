@@ -58,7 +58,10 @@ class Ledger:
             account = db.get(Account, 1)
             if replace is not None:
                 db.execute(update(Account).where(Account.id == 1).values(settings=replace))
-            return account.settings
+            value = dict(account.settings)
+            value.setdefault("budget", 20)
+            value["preferred_days"] = min(7, value.get("preferred_days", 7))
+            return value
 
     def watch(self, ticker=None, enabled=False):
         with Session(self.engine) as db, db.begin():

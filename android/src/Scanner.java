@@ -44,6 +44,12 @@ final class Scanner {
         double marketChance = Double.NaN;
         double modelChance = Double.NaN;
         double profitPerContract;
+        double floor = Double.NaN;
+        double verifiedCost;
+        int verifiedQuantity;
+        Instant checkedAt;
+        Instant expiresAt;
+        String model;
         double score;
         List<JSONObject> legs;
         Instant close;
@@ -54,7 +60,9 @@ final class Scanner {
     }
 
     static final class Settings {
-        int maxDays = 14;
+        int maxDays = 7;
+        double budget = 20;
+        String feed = "";
         boolean includeWeather = true;
         /** Set from the UI to wrap up early with whatever has been found. */
         volatile boolean stop;
@@ -65,7 +73,7 @@ final class Scanner {
         List<Double> gasValues;
     }
 
-    static final String[] CATEGORIES = {"Politics", "Elections", "Economics", "Financials", "Crypto", "Climate and Weather",
+    static final String[] CATEGORIES = {"Politics", "Elections", "Economics", "Financials", "Climate and Weather",
             "Sports", "Entertainment", "Science and Technology", "Companies", "World", "Health", "Social",
             "Transportation", "Mentions"};
 
@@ -108,6 +116,7 @@ final class Scanner {
 
     static Result scan(KalshiClient client, Settings settings, Progress progress) throws Exception {
         Result result = new Result();
+        settings.maxDays = Math.min(7, Math.max(1, settings.maxDays));
         String cursor = "";
         long started = System.currentTimeMillis();
         for (int page = 0; page < MAX_PAGES; page++) {
@@ -135,6 +144,7 @@ final class Scanner {
         } catch (Exception ignored) {
             // Keep what the main pass found.
         }
+        result.events.removeIf(e -> !eligibleEvent(e));
         if (!settings.skip.isEmpty()) {
             result.events.removeIf(event -> settings.skip.contains(event.optString("category"))
                     || (settings.skip.contains("Crypto") && looksCrypto(event.optString("event_ticker"))));
@@ -174,13 +184,125 @@ final class Scanner {
             }
         }
         backFavorites(found, result.weather, result.econ);
+        if (!settings.feed.isEmpty()) {
+            try { addFeed(client, settings, found); }
+            catch (Exception unavailable) { progress.update("Weekly feed unavailable. Checking local models…"); }
+        }
+        Instant deadline = Instant.now().plus(Duration.ofDays(settings.maxDays));
+        found.removeIf(o -> o.legs != null ? o.legs.stream().anyMatch(m -> !tradable(m) || closes(m).isAfter(deadline))
+                : !tradable(o.market) || closes(o.market).isAfter(deadline));
         verifyBundles(client, found, progress);
+        found.removeIf(o -> o.kind == Kind.FREE_MONEY && o.sets <= 0);
+        for (Opportunity o : new ArrayList<>(found)) {
+            if (o.market == null || o.kind == Kind.MOVER || Double.isNaN(o.modelChance)) continue;
+            WeatherResearch.Estimate wx = result.weather.get(o.market.optString("ticker"));
+            if (o.model == null && wx != null) o.floor = wx.lower(o.yes);
+            if (o.model == null && wx == null && settings.gasValues != null) {
+                EconModel.Gas gas = EconModel.gas(settings.gasDates, settings.gasValues);
+                if (gas != null) o.floor = EconModel.stress(gas, o.market, o.yes);
+            }
+            if (settings.stop || !verify(client, o, settings.budget)) found.remove(o);
+        }
+        found.removeIf(o -> o.checkedAt != null && !current(o));
         result.opportunities.addAll(rank(found));
         result.finishedAt = Instant.now();
         return result;
     }
 
+    static boolean crypto(JSONObject row) {
+        String text = (row.optString("title") + " " + row.optString("category") + " "
+                + row.optString("rules_primary") + " " + row.optString("rules_secondary")).toLowerCase(Locale.ROOT);
+        return looksCrypto(row.optString("event_ticker")) || looksCrypto(row.optString("ticker"))
+                || looksCrypto(row.optString("series_ticker"))
+                || text.matches("(?s).*\\b(crypto\\w*|bitcoin|ethereum|ether|solana|dogecoin|stablecoins?|altcoins?|"
+                    + "blockchain|memecoins?|btc|eth|xrp|bnb|usdc|usdt|litecoin|cardano|doge|defi|polkadot|"
+                    + "shiba inu|digital assets?|token price)\\b.*");
+    }
+
+    static boolean eligibleEvent(JSONObject event) {
+        if (event == null || crypto(event)) return false;
+        JSONArray rows = event.optJSONArray("markets");
+        for (int i = 0; rows != null && i < rows.length(); ++i)
+            if (tradable(rows.optJSONObject(i))) return true;
+        return false;
+    }
+
+    static boolean current(Opportunity o) {
+        Instant at = Instant.now();
+        return o.checkedAt != null && !o.checkedAt.isBefore(at.minusSeconds(120))
+                && (o.expiresAt == null || o.expiresAt.isAfter(at)) && tradable(o.market);
+    }
+
+    static boolean verify(KalshiClient client, Opportunity o, double budget) {
+        if (!tradable(o.market) || o.modelChance < .60 || !Double.isFinite(o.floor)
+                || o.market.optString("rules_primary").trim().isEmpty()
+                || staleReason(o.market, o.yes) != null) return false;
+        try {
+            JSONObject book = client.book(o.market.getString("ticker"));
+            List<KalshiClient.Level> asks = KalshiClient.offers(book, o.yes);
+            List<KalshiClient.Level> other = KalshiClient.offers(book, !o.yes);
+            if (asks.isEmpty() || other.isEmpty()) return false;
+            double ask = asks.get(0).price.doubleValue();
+            double spread = ask + other.get(0).price.doubleValue() - 1;
+            if (spread < -1e-9 || spread > MAX_SPREAD+1e-9 || Math.abs(ask-o.modelChance) > .30) return false;
+            int n = KalshiClient.affordable(asks, BigDecimal.valueOf(budget));
+            KalshiClient.Quote q = KalshiClient.estimate(asks, n);
+            if (q == null || (KalshiClient.estimate(asks, n+1) == null
+                    && budget-q.cost.doubleValue() >= asks.get(asks.size()-1).price.doubleValue()+.02)) return false;
+            double cost = q.cost.doubleValue()/n;
+            if (!(o.floor > cost && o.modelChance-cost >= .05)) return false;
+            o.checkedAt = Instant.now();
+            o.verifiedCost = q.cost.doubleValue();
+            o.verifiedQuantity = n;
+            o.profitPerContract = o.modelChance-cost;
+            o.marketChance = ask;
+            o.score = 400 + 100*(o.floor-cost);
+            o.badge = (o.yes ? "YES" : "NO") + " +" + cents(o.profitPerContract);
+            o.confidence = n + " contracts · " + money(o.verifiedCost) + " · stressed edge " + cents(o.floor-cost);
+            o.why = "Model " + percent(o.modelChance) + ", stress case " + percent(o.floor)
+                    + ", break-even " + percent(cost) + " with estimated fees. " + (o.model == null
+                    ? "Check the settlement source and unexpected changes before relying on this estimate." : o.why);
+            return current(o);
+        } catch (Exception unavailable) { return false; }
+    }
+
+    /** Optional operator-hosted feed. Re-check rules and depth directly with the exchange. */
+    static void addFeed(KalshiClient client, Settings settings, List<Opportunity> found) throws Exception {
+        if (!settings.feed.startsWith("https://")) return;
+        JSONArray rows = KalshiClient.jsonFrom(settings.feed + "/api/weekly").getJSONArray("rows");
+        for (int i = 0; i < Math.min(100, rows.length()) && !settings.stop; i++) {
+            try {
+                JSONObject f = rows.getJSONObject(i);
+                String ticker = f.getString("ticker");
+                if (!ticker.matches("[A-Za-z0-9_.-]{1,150}") || looksCrypto(ticker)) continue;
+                JSONObject m = client.market(ticker);
+                if (!tradable(m) || !ticker.equals(m.getString("ticker")) || !m.getString("rules_primary").equals(f.getString("rules_primary"))
+                        || !m.optString("rules_secondary").equals(f.getString("rules_secondary"))) continue;
+                JSONObject event = client.event(m.getString("event_ticker"));
+                if (crypto(event) || settings.skip.contains(event.optString("category"))) continue;
+                Opportunity o = new Opportunity();
+                o.kind = Kind.MODEL;
+                o.market = m;
+                o.event = event;
+                o.yes = f.getBoolean("yes");
+                o.model = f.getString("model");
+                o.modelChance = f.getDouble("p");
+                o.floor = f.getDouble("lower");
+                if (!(0 <= o.floor && o.floor <= o.modelChance && o.modelChance <= 1)) continue;
+                o.expiresAt = Instant.parse(f.getString("expires"));
+                if (!o.expiresAt.isAfter(Instant.now())) continue;
+                o.title = label(m);
+                o.context = o.model + " · " + until(closes(m));
+                o.why = f.getString("method");
+                found.add(o);
+            } catch (Exception unavailable) { /* One stale binding must not invalidate other forecasts. */ }
+        }
+    }
+
     static boolean tradable(JSONObject market) {
+        if (market == null || crypto(market)) return false;
+        Instant end = closes(market), at = Instant.now();
+        if (end == null || !end.isAfter(at) || end.isAfter(at.plusSeconds(604800))) return false;
         String status = market.optString("status");
         return ("active".equals(status) || "open".equals(status))
                 && (market.optString("market_type").isEmpty() || "binary".equals(market.optString("market_type")));
@@ -345,7 +467,7 @@ final class Scanner {
         Instant close = closes(market);
         if (close == null) return;
         double hours = Duration.between(now, close).toMinutes() / 60.0;
-        if (hours < 1 || hours > maxDays * 24.0) return;
+        if (!tradable(market) || hours < 1 || hours > Math.min(7, maxDays) * 24.0) return;
         double volume = KalshiClient.count(market, "volume");
         if (volume < 100) return;
         for (boolean yes : new boolean[]{true, false}) {
@@ -384,11 +506,11 @@ final class Scanner {
      * A 90¢ favorite wins 10¢ and loses 90¢, so being a few points too hopeful turns it into a
      * loser fast. The first scoreboard: favorites won 82% when the prices needed 85%.
      */
-    static final double FAVORITE_EDGE = 0.04;
+    static final double FAVORITE_EDGE = 0.05;
 
     /** Extra chance over the all-in price a pick needs: more for favorites, whose losses are lopsided. */
     static double edgeNeeded(double price, double usual) {
-        return price >= FAVORITE ? Math.max(usual, FAVORITE_EDGE) : usual;
+        return Math.max(.05, price >= FAVORITE ? Math.max(usual, FAVORITE_EDGE) : usual);
     }
 
     /**
@@ -549,7 +671,7 @@ final class Scanner {
         boolean yes = yesEdge >= noEdge;
         double edge = Math.max(yesEdge, noEdge);
         BigDecimal sideAsk = yes ? yesAsk : noAsk;
-        if (sideAsk == null || edge < edgeNeeded(sideAsk.doubleValue(), 0.03)) return null;
+        if (!Double.isFinite(p) || p < 0 || p > 1 || (yes ? p : 1-p) < .60 || sideAsk == null || edge < edgeNeeded(sideAsk.doubleValue(), 0.03)) return null;
         Opportunity o = new Opportunity();
         o.kind = Kind.AI;
         o.market = market;
@@ -561,7 +683,7 @@ final class Scanner {
         o.marketChance = ask == null ? Double.NaN : ask.doubleValue();
         o.modelChance = yes ? p : 1 - p;
         o.profitPerContract = edge;
-        o.badge = "Lean " + (yes ? "YES" : "NO") + " +" + cents(edge);
+        o.badge = "Research only";
         o.confidence = "AI confidence: " + research.confidence;
         o.why = research.summary;
         o.score = ("high".equals(research.confidence) ? 500 : "medium".equals(research.confidence) ? 400 : 200)
@@ -588,7 +710,8 @@ final class Scanner {
             String key = o.market != null ? o.market.optString("ticker")
                     : o.event != null ? o.event.optString("event_ticker") + "#" + o.badge : o.title;
             Opportunity existing = best.get(key);
-            if (existing == null || existing.score < o.score) best.put(key, o);
+            if (existing == null || (existing.checkedAt == null && o.checkedAt != null)
+                    || ((existing.checkedAt == null) == (o.checkedAt == null) && existing.score < o.score)) best.put(key, o);
         }
         List<Opportunity> sorted = new ArrayList<>(best.values());
         Collections.sort(sorted, (a, b) -> group(a.kind) != group(b.kind)

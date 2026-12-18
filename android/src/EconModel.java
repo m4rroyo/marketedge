@@ -73,7 +73,9 @@ final class EconModel {
         Instant close = Scanner.closes(market);
         if (close == null) return null;
         String rules = market.optString("rules_primary").toLowerCase(Locale.ROOT);
-        if (!rules.isEmpty() && !rules.contains("gas")) return null;
+        if (!rules.contains("gas") || !rules.contains("aaa") || !(rules.contains("national") || rules.contains("for united states"))) return null;
+        LocalDate today = LocalDate.now(ZoneOffset.UTC);
+        if (gas.asOf.isAfter(today) || gas.asOf.isBefore(today.minusDays(10))) return null;
         double[] at = gas.at(close);
         double mean = at[0], sigma = at[1];
         String strike = market.optString("strike_type");
@@ -112,6 +114,22 @@ final class EconModel {
                 if (pick != null) out.add(pick);
             }
         }
+    }
+
+    // Stress a one-basis-standard-deviation mismatch between weekly EIA and AAA.
+    static double stress(Gas gas, JSONObject market, boolean yes) {
+        Gas shifted = new Gas();
+        shifted.asOf = gas.asOf;
+        shifted.weeklyMove = gas.weeklyMove;
+        shifted.drift = gas.drift;
+        double worst = 1;
+        for (int i = -1; i <= 1; i++) {
+            shifted.latest = gas.latest + i*BASIS;
+            Double p = chance(shifted, market);
+            if (p == null) return Double.NaN;
+            worst = Math.min(worst, yes ? p : 1-p);
+        }
+        return worst;
     }
 
     static Scanner.Opportunity pick(JSONObject event, JSONObject market, Gas gas, double yesChance) {

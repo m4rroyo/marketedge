@@ -23,7 +23,9 @@ from urllib.parse import urlsplit
 
 from cryptography.fernet import InvalidToken
 
-from .intelligence import API_KEYS, ECONOMIC_SOURCES, DEFAULTS, SOURCES, MissingSourceKey, economics, forecast, rules_hash, signal, update_weather
+from . import forecasting, audit
+from .scope import allowed, crypto
+from .intelligence import fill, API_KEYS, ECONOMIC_SOURCES, DEFAULTS, SOURCES, MissingSourceKey, economics, forecast, rules_hash, signal, update_weather
 from .catalog import Catalog
 from .credentials import key_status, save_source_key
 from .ledger import Ledger
@@ -52,6 +54,9 @@ catalog_summary = (0, [])
 scan = {"markets": {}, "complete": False, "updated_at": None, "error": None}
 refresh_lock = asyncio.Lock()
 weather_signals = {}
+auto_rows = {}
+research = {}
+issues = {}
 event_metadata = {}
 events_updated = 0.0
 failures = (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError)
@@ -93,6 +98,8 @@ async def refresh_catalog():
     try:
         while True:
             page, cursor = await provider.page(cursor)
+            page = [row for row in page if allowed(row)]
+            auto_rows.update((r["ticker"], r) for r in page if r["ticker"].startswith(forecasting.AUTO))
             await asyncio.to_thread(catalog.store, page, generation)
             count += len(page)
             if not cursor:
@@ -156,25 +163,95 @@ async def refresh():
 
 async def reconcile():
     portfolio = ledger.portfolio()
-    for ticker in {e["ticker"] for e in portfolio["entries"] if e["outcome"] is None}:
+    pending = set() if DEMO else set(audit.pending())
+    for ticker in pending | {e["ticker"] for e in portfolio["entries"] if e["outcome"] is None}:
         try:
             row = await provider.detail(ticker)
             ledger.settle(row)
+            if ticker in pending:
+                audit.settle(row)
         except failures as error:
             logger.warning("reconcile_failed ticker=%s error_type=%s", ticker, type(error).__name__)
 
 
-async def worker():
+async def research_cycle():
+    global research, issues
+    configs = forecasting.config()
+    manual = set(bound_tickers("MARKETEDGE_EVIDENCE_FILE"))
+    for key, value in list(auto_rows.items()):
+        if not allowed(value):
+            del auto_rows[key]
+    automatic = set(auto_rows) - manual - set(configs)
+    tickers = set(configs) | set(weather_signals) | manual | automatic
+    failed_sources = set()
+    stats = {(r["model"], r["category"]): r for r in await asyncio.to_thread(audit.report)}
+    settings = ledger.settings()
+    issues = {}
+    research = {k:v for k,v in research.items() if k in tickers and allowed(v[0], settings["preferred_days"])
+                and parse_time(v[1]["expires_at"]) > now()}
+    for ticker in sorted(tickers):
+        try:
+            if not re.fullmatch(r"[A-Za-z0-9_.-]{1,150}", ticker):
+                continue
+            research.pop(ticker, None)
+            if ticker in automatic:
+                spec = forecasting.automatic(auto_rows[ticker])
+                if spec["source"] in failed_sources:
+                    issues[ticker] = "Source unavailable this cycle"
+                    continue
+                configs[ticker] = spec
+            row = await provider.detail(ticker, fresh=True)
+            if not allowed(row, settings["preferred_days"]):
+                continue
+            event = await provider.event(row["event_ticker"])
+            row = row | {"category": event.get("category") or row["category"], "event_title": event.get("title")}
+            if not row["category"] or crypto(row):
+                continue
+            evidence = (await forecasting.predict(row, configs[ticker]) if ticker in configs
+                        else configured_evidence(row))
+            if not evidence:
+                issues[ticker] = "No current rule-matched evidence"
+                continue
+            evidence.setdefault("model", "weather-nws-v1" if ticker in weather_signals else "empirical-v1")
+            evidence = audit.calibrate(evidence, stats.get((evidence["model"], row["category"]), {}))
+            try:
+                book = await provider.book(ticker, fresh=True)
+            except failures:
+                book = None
+            if parse_time(evidence["expires_at"]) <= now() or not allowed(row, settings["preferred_days"]):
+                continue
+            decision = signal(row, settings, evidence, book)
+            audit.record(row, decision, book, settings)
+            research[ticker] = (row, evidence, book)
+        except failures + (IndexError, ArithmeticError, OSError, sqlite3.Error) as exc:
+            if ticker in automatic and isinstance(exc, forecasting.MissingSourceKey):
+                failed_sources.add(configs[ticker]["source"])
+            if ticker in automatic and isinstance(exc, httpx.HTTPStatusError) and exc.request.url.host == "www.tsa.gov":
+                failed_sources.add("tsa")
+            issues[ticker] = type(exc).__name__
+            logger.warning("forecast_failed ticker=%s type=%s", ticker, type(exc).__name__)
+
+
+async def research_worker():
     global weather_signals
+    while True:
+        try:
+            bound = bound_tickers("MARKETEDGE_WEATHER_FILE")
+            rows = {ticker: row for ticker in bound if (row := catalog.get(ticker))}
+            weather_signals = await update_weather({k:v for k,v in rows.items() if allowed(v)})
+            await research_cycle()
+        except Exception:
+            logger.exception("research_cycle_failed")
+        await asyncio.sleep(ledger.settings()["scan_seconds"])
+
+
+async def worker():
     while True:
         if DEMO:
             await refresh()
             await refresh_events()
         else:
             await refresh_catalog()
-            bound = bound_tickers("MARKETEDGE_WEATHER_FILE")
-            rows = {ticker: row for ticker in bound if (row := catalog.get(ticker))}
-            weather_signals = await update_weather(rows)
         await reconcile()
         await asyncio.sleep(ledger.settings()["scan_seconds"])
 
@@ -185,11 +262,17 @@ async def lifespan(app):
     ledger.init(DEFAULTS)
     if not DEMO:
         catalog.init()
+        audit.init()
         catalog_summary = catalog.summary()
-    task = asyncio.create_task(worker())
-    yield
-    task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
+    tasks = [asyncio.create_task(worker())]
+    if not DEMO:
+        tasks.append(asyncio.create_task(research_worker()))
+    try:
+        yield
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 app = FastAPI(title="MarketEdge", lifespan=lifespan)
@@ -225,7 +308,7 @@ def ticker_check(ticker):
     return ticker
 
 
-def independent_forecast(row):
+def configured_evidence(row):
     if DEMO:
         return None
     cached = weather_signals.get(row["ticker"])
@@ -236,14 +319,43 @@ def independent_forecast(row):
     return forecast(row)
 
 
-def with_signal(row, settings):
-    snapshot = parse_time(row["observed_at"])
+def independent_forecast(row):
+    saved = research.get(row["ticker"])
+    if saved and not DEMO and allowed(row) and rules_hash(saved[0]) == rules_hash(row):
+        if parse_time(saved[1]["expires_at"]) > now():
+            return saved[1]
+    return None
+
+
+def with_signal(row, settings, book=None):
     evidence = independent_forecast(row)
-    result = signal(row, settings, evidence)
-    if not snapshot or (now() - snapshot).total_seconds() > 2 * settings["scan_seconds"]:
-        result.update(action="PASS", reason="Market quote is stale.")
-        result.pop("selected", None)
-    return row | {"signal": result}
+    if evidence and book is None:
+        row, evidence, book = research[row["ticker"]]
+    return row | {"signal": signal(row, settings, evidence, book)}
+
+
+@app.get("/api/weekly")
+def weekly():
+    rows = []
+    settings = ledger.settings()
+    for row, evidence, book in list(research.values()):
+        if DEMO or parse_time(evidence["expires_at"]) <= now():
+            continue
+        recommendation = signal(row, settings, evidence, book)
+        selected = recommendation.get("selected")
+        if selected:
+            rows.append({"ticker": row["ticker"], "rules_primary": row["rules_primary"],
+                         "rules_secondary": row["rules_secondary"], "model": evidence["model"],
+                         "method": evidence["methodology"], "expires": evidence["expires_at"],
+                         "yes": selected["side"] == "yes", "p": selected["probability"],
+                         "lower": selected["conservative_edge"] + selected["break_even"],
+                         "edge": selected["conservative_edge"]})
+    return {"rows": sorted(rows, key=lambda r: -r["edge"])}
+
+
+@app.get("/api/accuracy")
+def accuracy():
+    return {"scores": [] if DEMO else audit.report(), "issues": issues, "forecasts": len(research)}
 
 
 @app.get("/api/health")
@@ -258,21 +370,21 @@ def markets(q: str = Query("", max_length=200), category: str = "", view: Litera
         settings = ledger.settings()
         offset = (page - 1) * limit
         if view == "all":
-            rows, total = catalog.page(q, category, limit, offset)
+            rows, total = catalog.page(q, category, limit, offset, settings["preferred_days"])
             rows = [with_signal(row, settings) for row in rows]
         else:
-            tickers = ledger.watch() if view == "watch" else set(weather_signals) | set(bound_tickers("MARKETEDGE_EVIDENCE_FILE"))
-            rows = [with_signal(row, settings) for ticker in tickers if (row := catalog.get(ticker))
-                    and (parse_time(row["close_time"]) or now()) > now()
+            tickers = ledger.watch() if view == "watch" else set(research)
+            rows = [with_signal(row, settings) for ticker in tickers if (row := research[ticker][0] if ticker in research else catalog.get(ticker))
+                    and allowed(row, settings["preferred_days"])
                     and (not category or row["category"] == category)
                     and q.casefold() in (row["title"] + " " + row["ticker"]).casefold()]
             if view == "signals":
                 rows = [row for row in rows if row["signal"]["action"] != "PASS"]
-                rows.sort(key=lambda row: (row["signal"]["preferred"], row["signal"]["selected"]["expected_value"]), reverse=True)
+                rows.sort(key=lambda row: (row["signal"]["selected"]["conservative_edge"], row["signal"]["selected"]["expected_value"]), reverse=True)
             else:
                 rows.sort(key=lambda row: (-row["volume"], row["ticker"]))
             total, rows = len(rows), rows[offset:offset + limit]
-        count, categories = catalog_summary
+        count, categories = catalog.summary(settings["preferred_days"])
         return {"rows": rows, "total": total, "market_count": count, "categories": categories, "demo": False,
                 **{key: scan[key] for key in ("complete", "updated_at", "error")}}
     source = scan["markets"]
@@ -280,7 +392,7 @@ def markets(q: str = Query("", max_length=200), category: str = "", view: Litera
     available = []
     for row in source.values():
         close = parse_time(row["close_time"])
-        if not close or close <= current:
+        if not allowed(row, ledger.settings()["preferred_days"], current):
             continue
         event_category = event_metadata.get(row["event_ticker"], {}).get("category")
         available.append(row | {"category": event_category} if not row["category"] and isinstance(event_category, str) else row)
@@ -292,7 +404,7 @@ def markets(q: str = Query("", max_length=200), category: str = "", view: Litera
     if view == "signals":
         rows = [with_signal(row, settings) for row in rows]
         rows = [row for row in rows if row["signal"]["action"] != "PASS"]
-        rows.sort(key=lambda row: (row["signal"]["preferred"], row["signal"]["selected"]["expected_value"]), reverse=True)
+        rows.sort(key=lambda row: (row["signal"]["selected"]["conservative_edge"], row["signal"]["selected"]["expected_value"]), reverse=True)
     else:
         rows.sort(key=lambda row: (-row["volume"], row["ticker"]))
     offset = (page - 1) * limit
@@ -319,14 +431,17 @@ async def detail(ticker: str):
     extras = {name: None if isinstance(result, Exception) else result for name, result in zip(names, results)}
     if extras["event"] and extras["event"].get("category"):
         row["category"] = extras["event"]["category"]
-    return with_signal(row, ledger.settings()) | extras | {"rules_hash": rules_hash(row), "demo": DEMO}
+    if crypto(row) or (not row["result"] and not allowed(row, ledger.settings()["preferred_days"])):
+        raise HTTPException(404, "Market outside weekly scope")
+    return with_signal(row, ledger.settings(), extras["book"]) | extras | {"rules_hash": rules_hash(row), "demo": DEMO}
 
 
 class Settings(BaseModel):
     min_probability: float = Field(.60, ge=.5, le=1)
-    min_edge: float = Field(.10, ge=0, le=1)
-    preferred_days: int = Field(7, ge=1, le=365)
-    max_spread: float = Field(.10, ge=0, le=1)
+    budget: float = Field(20, ge=1, le=10000)
+    min_edge: float = Field(.05, ge=0, le=1)
+    preferred_days: int = Field(7, ge=1, le=7)
+    max_spread: float = Field(.05, ge=0, le=1)
     min_liquidity: float = Field(0, ge=0, le=1e9)
     notifications: bool = False
     scan_seconds: int = Field(60, ge=30, le=3600)
@@ -399,12 +514,20 @@ async def source_sample(source: Literal["fred", "bls", "eia"], fuel: Literal["ga
 
 @app.get("/api/watchlist")
 def watchlist():
-    return ledger.watch()
+    days = ledger.settings()["preferred_days"]
+    return [t for t in ledger.watch() if (r := scan["markets"].get(t) if DEMO else catalog.get(t))
+            and allowed(r, days)]
 
 
 @app.put("/api/watchlist/{ticker}")
 def watch(ticker: str, enabled: bool):
-    return ledger.watch(ticker_check(ticker), enabled)
+    ticker_check(ticker)
+    if enabled:
+        row = scan["markets"].get(ticker) if DEMO else catalog.get(ticker)
+        if not row or not allowed(row, ledger.settings()["preferred_days"]):
+            raise HTTPException(409, "Outside weekly scope")
+    ledger.watch(ticker, enabled)
+    return watchlist()
 
 
 class Trade(BaseModel):
@@ -413,19 +536,6 @@ class Trade(BaseModel):
     quantity: int = Field(ge=1, le=10000)
     max_cost: float = Field(gt=0, le=20000)
     request_id: UUID
-
-
-def fill(book, side, quantity):
-    remaining = quantity
-    levels = []
-    for bid, size in book["bids"]["no" if side == "yes" else "yes"]:
-        count = min(remaining, int(size))
-        if count:
-            levels.append((float(1 - Decimal(str(bid))), count))
-            remaining -= count
-        if not remaining:
-            return levels
-    raise ValueError("Insufficient visible depth for this quantity")
 
 
 @app.post("/api/paper/entries")
@@ -437,11 +547,17 @@ async def buy(order: Trade):
         return {"id": existing}
     try:
         row = await provider.detail(order.ticker, fresh=True)
+        if not DEMO:
+            event = await provider.event(row["event_ticker"])
+            row["category"] = event.get("category") or row["category"]
+            row["event_title"] = event.get("title")
+            if not row["category"]:
+                raise HTTPException(409, "Missing category")
         book = await provider.book(order.ticker, fresh=True)
     except failures:
         raise HTTPException(502, upstream_error)
     close = parse_time(row["close_time"])
-    if row["status"] not in ("active", "open") or row["market_type"] != "binary" or not close or close <= now():
+    if not allowed(row, ledger.settings()["preferred_days"]):
         raise HTTPException(409, "Market is unavailable for binary paper entries")
     try:
         evidence = independent_forecast(row)

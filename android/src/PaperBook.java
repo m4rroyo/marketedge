@@ -36,7 +36,8 @@ final class PaperBook {
                 int payout = o.yes ? 1 : o.legs.size() - 1;
                 perUnit = payout - o.profitPerContract;
                 if (perUnit <= 0) return null;
-                units = Math.max(1, (int) Math.floor(stake / perUnit));
+                units = (int) Math.floor(stake / perUnit);
+                if (units < 1) return null;
                 if (o.sets > 0) units = Math.min(units, o.sets);
                 bet.put("eventTicker", o.event == null ? "" : o.event.optString("event_ticker"));
                 bet.put("category", o.event == null ? "Other" : o.event.optString("category", "Other"));
@@ -49,7 +50,13 @@ final class PaperBook {
                 BigDecimal ask = KalshiClient.price(o.market, o.yes ? "yes_ask" : "no_ask");
                 if (ask == null || ask.doubleValue() <= 0 || ask.doubleValue() >= 1) return null;
                 perUnit = KalshiClient.allIn(ask).doubleValue();
-                units = Math.max(1, (int) Math.floor(stake / perUnit));
+                units = (int) Math.floor(stake / perUnit);
+                if (units < 1) return null;
+                if (o.verifiedQuantity > 0) {
+                    units = o.verifiedQuantity;
+                    perUnit = o.verifiedCost / units;
+                    if (o.verifiedCost > stake || !Scanner.current(o)) return null;
+                }
                 legs.put(leg(o.market));
                 bet.put("eventTicker", o.market.optString("event_ticker"));
                 bet.put("category", o.event != null ? o.event.optString("category", categoryGuess(o))
@@ -124,6 +131,7 @@ final class PaperBook {
         switch (o.kind) {
             case FREE_MONEY: return o.yes ? "FREE_YES" : "FREE_NO";
             case MODEL:
+                if (o.model != null) return o.model;
                 String base = o.econ ? "GAS_MODEL" : "MODEL";
                 return o.badge != null && o.badge.startsWith("Check") ? base + "_FLAGGED" : base;
             case NEAR_SURE: return Double.isNaN(o.modelChance) ? "NEAR_SURE" : "NEAR_SURE_BACKED";

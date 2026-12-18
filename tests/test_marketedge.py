@@ -41,11 +41,14 @@ def test_fill_reads_opposite_side_and_rounds_fees_per_level():
 @pytest.mark.parametrize(("probability", "action"), [(None, "PASS"), (.83, "BUY"), (.11, "SHORT"), (.55, "PASS")])
 def test_signal_uses_executable_price(probability, action):
     row = asyncio.run(Demo().detail("DEMO-ECON"))
-    result = signal(row, DEFAULTS, None if probability is None else {"probability": probability})
+    book = asyncio.run(Demo().book("DEMO-ECON"))
+    evidence = None if probability is None else {"probability": probability, "sample_size": 120,
+        "interval": [probability-.05, probability+.05]}
+    result = signal(row, DEFAULTS, evidence, book)
     assert result["action"] == action
     assert result["market_probability"] == pytest.approx(.44)
     if action == "BUY":
-        assert result["selected"]["edge"] == pytest.approx(.83-.46)
+        assert result["selected"]["edge"] == pytest.approx(.83-result["selected"]["break_even"])
 
 
 def test_evidence_is_rule_bound_and_expiring(tmp_path, monkeypatch):
