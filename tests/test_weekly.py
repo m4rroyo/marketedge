@@ -163,3 +163,57 @@ def test_event_weighting_drift_pause_and_calibration(market, tmp_path, monkeypat
     adjusted = audit.calibrate(e, stats)
     assert adjusted["probability"] == pytest.approx(.85)
     assert signal(row, DEFAULTS, adjusted, book)["action"] == "PASS"
+
+
+def test_dated_tsa_archive_uses_publication_timestamp(market, monkeypatch, tmp_path):
+    import json
+    row, _ = market
+    end = now().date()
+    path = tmp_path / "counts.json"
+    spec = binding(row) | dict(source="tsa", model="tsa", latest_date="reported",
+                               target_date=str(end), days=1, decimals=0, threshold=100)
+    archive = {"observed_at": now().isoformat(), "rows": [
+        [(end-timedelta(days=i)).strftime("%m/%d/%Y"), "123"] for i in range(1, 368)]}
+    path.write_text(json.dumps(archive))
+    monkeypatch.setenv("MARKETEDGE_TSA_FILE", str(path))
+    assert asyncio.run(f.predict(row, spec))["probability"] == 1
+    archive["observed_at"] = (now()-timedelta(days=1)).isoformat()
+    path.write_text(json.dumps(archive))
+    with pytest.raises(ValueError):
+        asyncio.run(f.predict(row, spec))
+
+
+def test_public_market_page_keeps_cursor_window_and_category(monkeypatch):
+    from backend.markets import Kalshi
+    client = Kalshi()
+    calls = []
+
+    async def get(path, params=None, **kwargs):
+        if path == "/series":
+            return {"series": [{"ticker": "KXTEST", "category": "Markets", "categories": ["Markets", "Crypto"]}]}, ""
+        calls.append(params)
+        return {"markets": [{"title": "Test", "ticker": "KXTEST-1", "event_ticker": "KXTEST-A"}]}, ""
+
+    monkeypatch.setattr(client, "get", get)
+    rows, _ = asyncio.run(client.page(""))
+    asyncio.run(client.page("next"))
+    assert rows[0]["category"] == "Crypto"
+    assert "status" not in calls[0] and calls[0]["min_close_ts"] == calls[1]["min_close_ts"]
+
+
+def test_live_paper_route_enforces_scope_before_entry(monkeypatch, market):
+    from uuid import uuid4
+    from fastapi import HTTPException
+    row, _ = market
+
+    class Source(Demo):
+        async def detail(self, ticker, fresh=False):
+            return row | {"close_time": (now()+timedelta(days=8)).isoformat()}
+
+    monkeypatch.setattr(main, "DEMO", False)
+    monkeypatch.setattr(main, "provider", Source())
+    monkeypatch.setattr(main, "ledger", SimpleNamespace(settings=lambda: DEFAULTS, existing=lambda _: None))
+    order = main.Trade(ticker=row["ticker"], side="yes", quantity=1, max_cost=1, request_id=uuid4())
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(main.buy(order))
+    assert error.value.status_code == 409

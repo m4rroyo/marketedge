@@ -1,6 +1,8 @@
 # Status
 
-The MVP includes a responsive market explorer, browser-based scanner, contract details, depth-based paper calculator, watchlist, portfolio, and performance and settings screens. The backend scans the unfiltered open cursor, queries individual events and market history, reconciles finalized contracts, and uses separate fixture and live SQLite ledgers by default.
+See [December 18 forecasting review](CLAUDE_REVIEW.md) for current results. The original MVP verification notes below are historical.
+
+The MVP includes a responsive market explorer, browser-based scanner, contract details, depth-based paper calculator, watchlist, portfolio, and performance and settings screens. The backend scans a seven-day close-time cursor, queries individual events and market history, reconciles finalized contracts, and uses separate fixture and live SQLite ledgers by default.
 
 ## Official sources and access
 

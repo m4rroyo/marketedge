@@ -223,8 +223,8 @@ async def research_cycle():
             decision = signal(row, settings, evidence, book)
             audit.record(row, decision, book, settings)
             research[ticker] = (row, evidence, book)
-        except failures + (IndexError, ArithmeticError, OSError, sqlite3.Error) as exc:
-            if ticker in automatic and isinstance(exc, forecasting.MissingSourceKey):
+        except failures + (IndexError, ArithmeticError, OSError, sqlite3.Error, InvalidToken) as exc:
+            if ticker in automatic and isinstance(exc, MissingSourceKey):
                 failed_sources.add(configs[ticker]["source"])
             if ticker in automatic and isinstance(exc, httpx.HTTPStatusError) and exc.request.url.host == "www.tsa.gov":
                 failed_sources.add("tsa")
@@ -431,6 +431,8 @@ async def detail(ticker: str):
     extras = {name: None if isinstance(result, Exception) else result for name, result in zip(names, results)}
     if extras["event"] and extras["event"].get("category"):
         row["category"] = extras["event"]["category"]
+    if extras["event"]:
+        row["event_title"] = extras["event"].get("title")
     if crypto(row) or (not row["result"] and not allowed(row, ledger.settings()["preferred_days"])):
         raise HTTPException(404, "Market outside weekly scope")
     return with_signal(row, ledger.settings(), extras["book"]) | extras | {"rules_hash": rules_hash(row), "demo": DEMO}
@@ -556,7 +558,6 @@ async def buy(order: Trade):
         book = await provider.book(order.ticker, fresh=True)
     except failures:
         raise HTTPException(502, upstream_error)
-    close = parse_time(row["close_time"])
     if not allowed(row, ledger.settings()["preferred_days"]):
         raise HTTPException(409, "Market is unavailable for binary paper entries")
     try:

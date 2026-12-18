@@ -1,4 +1,5 @@
 """Rule-bound, as-of forecasts. All target values are in settlement units."""
+import hashlib
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from math import cos, sin, tau, isfinite, log, exp
@@ -8,7 +9,7 @@ import os
 from pathlib import Path
 from functools import lru_cache
 
-from .intelligence import IndependentData, MissingSourceKey, SOURCES, estimate, rules_hash
+from .intelligence import IndependentData, SOURCES, estimate, rules_hash
 from .markets import now, parse_time
 
 # Optional covariates are supplied as point-in-time observations, never future realized inputs.
@@ -105,6 +106,9 @@ def panel(spec, at):
         rows.append((cutoff, release, vector(item), number(item["actual"])))
     center, errors = walk(tuple(rows[-320:]), vector(spec["current"]))
     values = [center+e for e in errors]
+    if spec["model"] == "sports" and all(y in (0, 1) for _, _, _, y in rows):
+        # A continuous residual distribution is inappropriate for binary wins.
+        raise ValueError("Use signed scoring margin as the sports target")
     if spec["model"] == "weather" and "observed_extreme" in spec:
         clamp = {"high": max, "low": min}[spec["extreme"]]
         values = [clamp(v, number(spec["observed_extreme"])) for v in values]
@@ -241,8 +245,13 @@ async def predict(row, spec):
             raise ValueError("Model requires point-in-time inputs")
         if (source == "tsa") != (model == "tsa"):
             raise ValueError("Mismatched TSA data")
-        data, stamp = await CLIENTS[source].retrieve(series_id=spec.get("series_id", "default"),
-                                                     fuel=spec.get("fuel", "gasoline"), limit=550)
+        archive = os.getenv("MARKETEDGE_TSA_FILE") if source == "tsa" else None
+        if archive:
+            data = json.loads(Path(archive).read_text())
+            stamp = data["observed_at"]
+        else:
+            data, stamp = await CLIENTS[source].retrieve(series_id=spec.get("series_id", "default"),
+                                                         fuel=spec.get("fuel", "gasoline"), limit=550)
         observed = timestamp(stamp)
         series = parse_series(source, data)
         if model == "tsa" and spec["latest_date"] == "reported":
@@ -271,6 +280,8 @@ async def predict(row, spec):
             lo, hi = estimate(shifted, {})["interval"]
             result["interval"] = [min(lo, result["interval"][0]), max(hi, result["interval"][1])]
         result["opposing"].append("Weekly EIA prices proxy AAA. Bounds include a ±6 cent basis stress, not an empirically guaranteed bound.")
+    result["inputs_digest"] = hashlib.sha256(json.dumps(
+        spec if source == "panel" else [spec, data], sort_keys=True).encode()).hexdigest()
     if model == "fed" and "futures_yes" in spec:
         ref = number(spec["futures_yes"])
         if not 0 <= ref <= 1:
@@ -290,7 +301,8 @@ def automatic(row):
 
     series = row["ticker"].split("-")[0]
     text = row["rules_primary"]
-    if row["rules_secondary"].strip() or not row["event_ticker"].startswith(series+"-"):
+    secondary = row["rules_secondary"].strip()
+    if (secondary and series not in ("KXTSAW", "KXTSAD")) or not row["event_ticker"].startswith(series+"-"):
         raise ValueError("Ambiguous rules")
     base = dict(rules_hash=rules_hash(row), expires_at=row["close_time"], release_at=row["close_time"],
                 decimals=0, transform="level", comparator="gte")
@@ -326,6 +338,12 @@ def automatic(row):
         base.update(comparator="gt", decimals=6)
     else:
         raise ValueError("Unrecognized series")
+    # Pin the reviewed Dec 18 2026 publication/expiry qualifiers. Only the target date varies.
+    if secondary:
+        approved = {"KXTSAW": "a7c5cb0140156156f9a3fd33e393b1e2b8ac0ace18b4536138f85ece8bd09c16",
+                    "KXTSAD": "51d7085958bdb7cc33300de050135484e5d4e48381bc0aa6061b5aa19ac7e577"}
+        if hashlib.sha256(secondary.replace(day, "{date}").encode()).hexdigest() != approved[series]:
+            raise ValueError("Unreviewed TSA publication terms")
     target = datetime.strptime(day, "%B %d, %Y").date()
     return base | dict(model="tsa", source="tsa", units="passengers", settlement_source="TSA",
                        threshold=threshold, days=days, target_date=str(target), latest_date="reported")

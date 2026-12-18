@@ -91,13 +91,17 @@ final class PaperRunner {
 
     /** Looks up results for bets whose markets have closed. Network call: run off the main thread. */
     static int settle(Context context, KalshiClient client) {
-        List<String> tickers = PaperBook.pendingTickers(bets(context), Instant.now());
+        List<String> tickers = new ArrayList<>(PaperBook.pendingTickers(bets(context), Instant.now()));
+        try (ForecastHistory history = new ForecastHistory(context)) { history.pending(tickers); }
+        catch (android.database.SQLException ignored) { /* still grade paper trades */ }
         Map<String, JSONObject> markets = new HashMap<>();
         for (String ticker : tickers) {
             try { markets.put(ticker, client.market(ticker)); } catch (Exception ignored) { /* try next time */ }
         }
         prefs(context).edit().putLong("paper.lastCheck", System.currentTimeMillis()).apply();
         if (markets.isEmpty()) return 0;
+        try (ForecastHistory history = new ForecastHistory(context)) { history.grade(markets); }
+        catch (android.database.SQLException ignored) { /* retry next check */ }
         synchronized (LOCK) {
             SharedPreferences prefs = prefs(context);
             List<JSONObject> bets = PaperBook.read(prefs.getString(BETS, ""));
@@ -127,6 +131,7 @@ final class PaperRunner {
             loadGas(new Vault(prefs), settings);
             loadWeatherBias(prefs);
             Scanner.Result result = Scanner.scan(client, settings, message -> {});
+            ForecastHistory.scan(context, result);
             saveWeatherBias(prefs);
             List<Scanner.Opportunity> picks = new ArrayList<>(result.opportunities);
             logPicks(context, picks);

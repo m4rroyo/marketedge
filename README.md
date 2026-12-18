@@ -1,6 +1,6 @@
 # MarketEdge
 
-MarketEdge is a single-user Kalshi intelligence and paper-trading workspace. It scans open contracts without restricting categories. Market prices, independent probabilities, and simulated fills are displayed separately.
+MarketEdge is a single-user Kalshi intelligence and paper-trading workspace. It screens active non-crypto binary contracts closing within 168 hours. Market prices, independent probabilities, and simulated fills are displayed separately.
 
 ## Run
 
@@ -32,7 +32,7 @@ For a Docker build behind a managed TLS proxy, supply its trusted combined CA bu
 
 ## Independent forecasts
 
-Every contract is discoverable through the open feed. BUY means purchasing YES. SHORT means purchasing NO. PASS covers missing evidence, stale quotes, closed markets, and thresholds that fail. There are no configured live forecasts in a fresh checkout.
+See [weekly forecasting](WEEKLY_FORECASTS.md) and the [review and change log](CLAUDE_REVIEW.md) for scope, activation, model limitations and tests. BUY means purchasing YES. SHORT means purchasing NO. PASS covers missing evidence, stale quotes, closed markets, and thresholds that fail. Supported weekly gas, jobless claims and TSA rule templates activate when matching contracts and current data are available. Other forecasts need reviewed bindings.
 
 Market details show the settlement rules hash via the API. The hash binds a local evidence record to both rule fields. Edit bindings only after validating exact dates, station or release, units, comparator, forecast horizon, and settlement source.
 
@@ -41,7 +41,7 @@ Market details show the settlement rules hash via the API. The hash binds a loca
 
 The method uses the empirical success proportion and a 95% Wilson interval. The interval describes sampling uncertainty under comparable, independent cases. Selection bias, model drift, correlated cases, and source revisions can invalidate it. This release includes no validated calibration dataset.
 
-The YES quote midpoint estimates the displayed market probability. Signal advantage is independent side probability minus that side's ask. Break-even is premium plus estimated fees divided by quantity. Net EV is expected payout minus entry cost. A positive EV is required. The seven-day preference changes ranking rather than excluding later markets. Fees use the general estimated taker formula of 7% × quantity × price × (1 − price), rounded up to a cent per simulated fill level. Product-specific schedules and waivers can differ.
+The YES quote midpoint estimates the displayed market probability. Net edge is independent side probability minus estimated position break-even. Break-even is premium plus estimated fees divided by quantity. Net EV is expected payout minus entry cost. A positive EV is required. The closing window is a hard cap. The scanner ranks positive stressed edges first and uses total position EV as a tiebreaker. Fees use the general estimated taker formula of 7% × quantity × price × (1 − price), rounded up to a cent per simulated fill level. Product-specific schedules and waivers can differ.
 
 Paper fills re-fetch the book, consume the opposite-side bid ladder, enforce the confirmed cost ceiling, and debit the ledger once per request ID. The app marks open positions at available best bid before exit fees and records finalized payouts independently of marked P/L. See [STATUS.md](STATUS.md) for validation and limitations.
 

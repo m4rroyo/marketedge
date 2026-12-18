@@ -22,7 +22,7 @@ final class Scanner {
     enum Kind {
         FREE_MONEY("Free money"),
         MODEL("Model edge"),
-        AI("AI pick"),
+        AI("AI research"),
         NEAR_SURE("Likely win"),
         MOVER("Moving");
 
@@ -92,7 +92,7 @@ final class Scanner {
     static boolean looksCrypto(String eventTicker) {
         String t = eventTicker.toUpperCase(java.util.Locale.ROOT);
         for (String coin : new String[]{"BTC", "ETH", "SOL", "XRP", "DOGE", "SHIBA", "SHIB", "BNB", "ADA", "LTC", "AVAX", "HYPE", "SUI", "LINK"}) {
-            if (t.startsWith("KX" + coin) && !t.startsWith("KXSOLAR")) return true;
+            if ((t.startsWith("KX" + coin) || t.startsWith(coin + "-")) && !t.startsWith("KXSOLAR")) return true;
         }
         return false;
     }
@@ -127,7 +127,7 @@ final class Scanner {
             if (rows != null) {
                 for (int i = 0; i < rows.length(); i++) {
                     JSONObject event = rows.optJSONObject(i);
-                    if (event != null && !event.optString("event_ticker").isEmpty()) result.events.add(event);
+                    if (eligibleEvent(event)) result.events.add(event);
                 }
             }
             String next = payload.optString("cursor", "");
