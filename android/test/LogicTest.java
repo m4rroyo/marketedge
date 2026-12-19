@@ -18,6 +18,12 @@ public final class LogicTest {
     public static void main(String[] args) throws Exception {
         check(!Scanner.tradable(market("KXBTC-TEST", "0.60", "0.41", "3600")), "Crypto excluded");
         check(!Scanner.tradable(market("X", "0.60", "0.41", "604801")), "Weekly cap");
+        check(Scanner.viewable(market("X", "0.60", "0.41", "1209600")), "Two-week market still browsable");
+        check(!Scanner.viewable(market("KXBTC-TEST", "0.60", "0.41", "1209600")), "Crypto never browsable");
+        ClaudeResearch.Result longAi = new ClaudeResearch.Result();
+        longAi.probabilityYes = 0.80;
+        Scanner.Opportunity longPick = Scanner.fromResearch(market("LONG-A", "0.60", "0.41", "1209600"), longAi);
+        check(longPick != null && longPick.badge.startsWith("Lean YES"), "AI pick on a two-week market says Lean YES");
         check(!Scanner.tradable(market("X", "0.60", "0.41", "-1")), "Expired market");
         check(!Scanner.tradable(market("X", "0.60", "0.41", "3600").put("category", "Crypto")), "Category exclusion");
         JSONObject regular = market("KXAAAGASW-TEST", "0.50", "0.51", "86400")

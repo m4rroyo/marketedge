@@ -106,7 +106,7 @@ final class EconModel {
             JSONArray markets = event.optJSONArray("markets");
             for (int i = 0; markets != null && i < markets.length(); i++) {
                 JSONObject market = markets.optJSONObject(i);
-                if (market == null || !Scanner.tradable(market)) continue;
+                if (market == null || !Scanner.viewable(market)) continue;
                 Double yesChance = chance(gas, market);
                 if (yesChance == null) continue;
                 chances.put(market.optString("ticker"), yesChance);

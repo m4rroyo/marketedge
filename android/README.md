@@ -4,7 +4,7 @@ MarketEdge 1.0 is a native Android 8+ app. It talks directly to Kalshi from your
 
 ## Weekly scanner
 
-The upper limit is 168 hours to trading close. Crypto is excluded. Gas and weather run locally with their existing data sources. The optional private HTTPS feed in Settings imports passing signals from [the backend](../WEEKLY_FORECASTS.md). Local checks reprice each imported pick. The app never sends keys to this feed. Device-local Brier scores on the Scoreboard include untraded native scan forecasts. The server evaluates its own forecasts separately.
+The automatic scanner only picks markets within 168 hours of trading close. Explore, market pages, the watchlist and AI research still show markets of any length. Crypto is excluded. Gas and weather run locally with their existing data sources. The optional private HTTPS feed in Settings imports passing signals from [the backend](../WEEKLY_FORECASTS.md). Local checks reprice each imported pick. The app never sends keys to this feed. Device-local Brier scores on the Scoreboard include untraded native scan forecasts. The server evaluates its own forecasts separately.
 
 ## Get the app
 
@@ -24,7 +24,7 @@ The workflow keeps one signing key in the Actions cache so updates install over 
 - **Edges** (the scanner): samples open events within scan limits and ranks:
   - **Free money**: buying every NO (or every YES) in a mutually exclusive event for less than it must pay out.
   - **Model edges**: the GFS ensemble weather model for daily-high markets in seven cities.
-  - **AI research**: Claude researches a market on the web and gives its own odds.
+  - **AI picks**: Claude researches a market on the web and gives its own odds. AI picks are paper-bet too, so the Scoreboard can compare AI vs no-AI.
   - **Likely wins**: 85–98.5¢ favorites that settle within your chosen window, ranked by return per day.
   - **Movers**: 10+ point moves in a day on real volume.
 - **Watchlist** and **Settings**.

@@ -62,7 +62,7 @@ final class KalshiClient {
             JSONArray rows = payload.optJSONArray("markets");
             for (int i = 0; rows != null && i < rows.length(); i++) {
                 JSONObject market = rows.optJSONObject(i);
-                if (market == null || !Scanner.tradable(market)) continue;
+                if (market == null || !Scanner.viewable(market)) continue;
                 seen++;
                 String event = market.optString("event_ticker");
                 if (event.isEmpty() || known.contains(event) || (noCrypto && Scanner.looksCrypto(event))) continue;

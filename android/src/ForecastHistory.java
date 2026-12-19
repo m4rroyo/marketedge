@@ -31,7 +31,7 @@ final class ForecastHistory extends SQLiteOpenHelper {
     }
 
     void append(JSONObject m, String model, double p, String decision) {
-        if (!Scanner.tradable(m) || !(0 <= p && p <= 1)) return;
+        if (!Scanner.viewable(m) || !(0 <= p && p <= 1)) return;
         BigDecimal bid = KalshiClient.price(m, "yes_bid"), ask = KalshiClient.price(m, "yes_ask");
         ContentValues row = new ContentValues();
         row.put("ticker", m.optString("ticker"));

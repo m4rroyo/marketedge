@@ -22,7 +22,7 @@ final class Scanner {
     enum Kind {
         FREE_MONEY("Free money"),
         MODEL("Model edge"),
-        AI("AI research"),
+        AI("AI pick"),
         NEAR_SURE("Likely win"),
         MOVER("Moving");
 
@@ -223,7 +223,7 @@ final class Scanner {
         if (event == null || crypto(event)) return false;
         JSONArray rows = event.optJSONArray("markets");
         for (int i = 0; rows != null && i < rows.length(); ++i)
-            if (tradable(rows.optJSONObject(i))) return true;
+            if (viewable(rows.optJSONObject(i))) return true;
         return false;
     }
 
@@ -299,13 +299,19 @@ final class Scanner {
         }
     }
 
-    static boolean tradable(JSONObject market) {
+    /** A live, non-crypto binary market with any close date: fine to browse, watch, research or paper-buy by hand. */
+    static boolean viewable(JSONObject market) {
         if (market == null || crypto(market)) return false;
-        Instant end = closes(market), at = Instant.now();
-        if (end == null || !end.isAfter(at) || end.isAfter(at.plusSeconds(604800))) return false;
+        Instant end = closes(market);
+        if (end == null || !end.isAfter(Instant.now())) return false;
         String status = market.optString("status");
         return ("active".equals(status) || "open".equals(status))
                 && (market.optString("market_type").isEmpty() || "binary".equals(market.optString("market_type")));
+    }
+
+    /** What the automatic scanner may pick: viewable and closing within seven days. */
+    static boolean tradable(JSONObject market) {
+        return viewable(market) && !closes(market).isAfter(Instant.now().plusSeconds(604800));
     }
 
     static Instant closes(JSONObject market) {
@@ -662,7 +668,7 @@ final class Scanner {
     }
 
     static Opportunity fromResearch(JSONObject market, ClaudeResearch.Result research) {
-        if (research == null || !tradable(market)) return null;
+        if (research == null || !viewable(market)) return null;
         double p = research.probabilityYes;
         BigDecimal yesAsk = KalshiClient.price(market, "yes_ask");
         BigDecimal noAsk = KalshiClient.price(market, "no_ask");
@@ -683,7 +689,7 @@ final class Scanner {
         o.marketChance = ask == null ? Double.NaN : ask.doubleValue();
         o.modelChance = yes ? p : 1 - p;
         o.profitPerContract = edge;
-        o.badge = "Research only";
+        o.badge = "Lean " + (yes ? "YES" : "NO") + " +" + cents(edge);
         o.confidence = "AI confidence: " + research.confidence;
         o.why = research.summary;
         o.score = ("high".equals(research.confidence) ? 500 : "medium".equals(research.confidence) ? 400 : 200)
