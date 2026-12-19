@@ -132,11 +132,30 @@ class Kalshi:
                     await asyncio.sleep(float(retry_after) if retry_after is not None else 0.5 * 2**attempt)
 
     async def page(self, cursor):
-        payload, stamp = await self.get("/markets", {"limit": 1000, "status": "open", **({"cursor": cursor} if cursor else {})})
+        # Kalshi close-time filters cannot be combined with status=open.
+        if not cursor:
+            self.window = int(now().timestamp())
+            self.categories = {}
+            try:
+                series, _ = await self.get("/series", ttl=3600)
+                for item in series["series"]:
+                    names = (item.get("categories") or []) + [item.get("category") or ""]
+                    self.categories[item["ticker"]] = next((n for n in names if "crypto" in n.lower()),
+                                                              item.get("category") or "")
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+                log.warning("series_metadata_unavailable")
+                raise ValueError("Missing series metadata")
+        payload, stamp = await self.get("/markets", {"limit": 1000, "min_close_ts": self.window,
+            "max_close_ts": self.window + 604801, "mve_filter": "exclude", **({"cursor": cursor} if cursor else {})})
         rows = []
         for row in payload["markets"]:
             try:
-                rows.append(market(row, stamp))
+                parsed = market(row, stamp)
+                category = self.categories.get(parsed["event_ticker"].split("-")[0])
+                if category and ("crypto" in category.lower() or not parsed["category"]):
+                    parsed["category"] = category
+                if parsed["category"]:
+                    rows.append(parsed)
             except ValueError:
                 log.warning("invalid_market_record")
         return rows, payload.get("cursor") or ""

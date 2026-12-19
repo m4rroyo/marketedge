@@ -223,7 +223,7 @@ final class WeatherResearch {
         }
         for (int i = 0; i < contracts.length(); i++) {
             JSONObject row = contracts.optJSONObject(i);
-            if (row == null) continue;
+            if (!Scanner.viewable(row)) continue;
             Estimate result = estimate(row, ensemble, nws, today, book);
             if (result != null) estimates.add(result);
         }

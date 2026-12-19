@@ -16,6 +16,26 @@ public final class LogicTest {
     private static int failures;
 
     public static void main(String[] args) throws Exception {
+        check(!Scanner.tradable(market("KXBTC-TEST", "0.60", "0.41", "3600")), "Crypto excluded");
+        check(!Scanner.tradable(market("X", "0.60", "0.41", "604801")), "Weekly cap");
+        check(Scanner.viewable(market("X", "0.60", "0.41", "1209600")), "Two-week market still browsable");
+        check(!Scanner.viewable(market("KXBTC-TEST", "0.60", "0.41", "1209600")), "Crypto never browsable");
+        ClaudeResearch.Result longAi = new ClaudeResearch.Result();
+        longAi.probabilityYes = 0.80;
+        Scanner.Opportunity longPick = Scanner.fromResearch(market("LONG-A", "0.60", "0.41", "1209600"), longAi);
+        check(longPick != null && longPick.badge.startsWith("Lean YES"), "AI pick on a two-week market says Lean YES");
+        check(!Scanner.tradable(market("X", "0.60", "0.41", "-1")), "Expired market");
+        check(!Scanner.tradable(market("X", "0.60", "0.41", "3600").put("category", "Crypto")), "Category exclusion");
+        JSONObject regular = market("KXAAAGASW-TEST", "0.50", "0.51", "86400")
+                .put("rules_primary", "If average regular gas prices for United States are strictly greater than $3.3700 on Dec 21, 2026 according to AAA, then the market resolves to Yes.")
+                .put("strike_type", "greater").put("floor_strike", 3.37);
+        EconModel.Gas current = new EconModel.Gas();
+        current.asOf = java.time.LocalDate.now(java.time.ZoneOffset.UTC);
+        current.latest = 3.38;
+        check(EconModel.stress(current, regular, true) < EconModel.chance(current, regular),
+                "AAA US contract uses adverse basis stress");
+        check(!Scanner.tradable(market("KXAAAGASW-TEST", "0.50", "0.51", "86400").put("close_time", "bad")),
+                "Unparseable deadline rejected");
         bundleNoLocksProfit();
         paperBookGrades();
         gasModelPrices();
@@ -105,7 +125,7 @@ public final class LogicTest {
     private static void nearSureRanksBySettlement() throws Exception {
         JSONObject event = new JSONObject().put("event_ticker", "EV").put("title", "Thing").put("category", "Economics");
         List<Scanner.Opportunity> soon = run("nearSure", event, market("S", "0.95", "0.06", "86400"), Instant.now(), 14);
-        List<Scanner.Opportunity> later = run("nearSure", event, market("L", "0.95", "0.06", "864000"), Instant.now(), 14);
+        List<Scanner.Opportunity> later = run("nearSure", event, market("L", "0.95", "0.06", "518400"), Instant.now(), 14);
         check(soon.size() == 1 && later.size() == 1 && soon.get(0).score > later.get(0).score,
                 "Same 95¢ favorite ranks higher when it settles sooner");
         List<Scanner.Opportunity> far = run("nearSure", event, market("F", "0.95", "0.06", "3000000"), Instant.now(), 14);
@@ -183,7 +203,7 @@ public final class LogicTest {
     private static void paperBookGrades() throws Exception {
         ClaudeResearch.Result research = new ClaudeResearch.Result();
         research.probabilityYes = 0.80;
-        JSONObject m = market("PAPER-A", "0.60", "0.41", "-60").put("title", "Will A happen?").put("event_ticker", "PAPER");
+        JSONObject m = market("PAPER-A", "0.60", "0.41", "60").put("title", "Will A happen?").put("event_ticker", "PAPER");
         Scanner.Opportunity pick = Scanner.fromResearch(m, research);
         JSONObject bet = PaperBook.fromOpportunity(pick, 10, 0.80, 1000);
         check(bet != null && bet.getInt("contracts") == 16 && bet.getString("side").equals("yes")
@@ -191,7 +211,7 @@ public final class LogicTest {
         List<JSONObject> bets = new ArrayList<>();
         bets.add(bet);
         check(PaperBook.alreadyOpen(bets, PaperBook.fromOpportunity(pick, 10, 0.80, 2000)), "Rescans don't double-log an open bet");
-        check(PaperBook.pendingTickers(bets, Instant.now()).contains("PAPER-A"), "Closed market is queued for grading");
+        check(PaperBook.pendingTickers(bets, Instant.now().plusSeconds(120)).contains("PAPER-A"), "Closed market is queued for grading");
         Map<String, JSONObject> results = new HashMap<>();
         results.put("PAPER-A", new JSONObject().put("status", "closed").put("result", ""));
         check(!PaperBook.settle(bet, results, 3000), "Waits while Kalshi hasn't posted a result");

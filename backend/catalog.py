@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 
+from .scope import allowed
 from .markets import now, parse_time
 
 
@@ -13,7 +14,7 @@ def data_file(name):
 
 class Catalog:
     def connect(self):
-        return closing(sqlite3.connect(data_file("marketedge-catalog.db"), timeout=15))
+        return closing(sqlite3.connect(data_file("marketedge-weekly.db"), timeout=15))
 
     def init(self):
         with self.connect() as db:
@@ -33,7 +34,7 @@ class Catalog:
         records = []
         for row in rows:
             closes = parse_time(row["close_time"])
-            if closes:
+            if closes and allowed(row):
                 records.append((row["ticker"], closes.timestamp(), row["volume"], row["category"],
                                 (row["title"] + " " + row["ticker"]).casefold(), generation, json.dumps(row)))
         with self.connect() as db, db:
@@ -57,10 +58,10 @@ class Catalog:
             record = db.execute("SELECT payload FROM catalog WHERE ticker=?", (ticker,)).fetchone()
         return json.loads(record[0]) if record else None
 
-    def page(self, query, category, limit, offset):
+    def page(self, query, category, limit, offset, days=7):
         present = now().timestamp()
-        clauses = ["closes > ?"]
-        values = [present]
+        clauses = ["closes > ?", "closes <= ?"]
+        values = [present, present + min(days, 7)*86400]
         if query:
             clauses.append("instr(search, ?) > 0")
             values.append(query.casefold())
@@ -74,8 +75,8 @@ class Catalog:
                                ORDER BY volume DESC, ticker LIMIT ? OFFSET ?""", [*values, limit, offset]).fetchall()
         return [json.loads(row[0]) for row in rows], total
 
-    def summary(self):
+    def summary(self, days=7):
         with self.connect() as db:
-            groups = db.execute("SELECT category, count(*) FROM catalog WHERE closes > ? GROUP BY category",
-                                (now().timestamp(),)).fetchall()
+            groups = db.execute("SELECT category, count(*) FROM catalog WHERE closes > ? AND closes <= ? GROUP BY category",
+                                (now().timestamp(), now().timestamp()+min(days, 7)*86400)).fetchall()
         return sum(count for _, count in groups), sorted(name for name, _ in groups if name)

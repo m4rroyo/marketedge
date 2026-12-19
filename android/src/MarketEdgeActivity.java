@@ -358,7 +358,7 @@ public final class MarketEdgeActivity extends Activity {
             JSONArray rows = payload.optJSONArray("events");
             for (int j = 0; rows != null && j < rows.length(); j++) {
                 JSONObject event = rows.optJSONObject(j);
-                if (event != null && !event.optString("event_ticker").isEmpty()) result.events.add(event);
+                if (Scanner.eligibleEvent(event)) result.events.add(event);
             }
             String next = payload.optString("cursor", "");
             if (next.isEmpty() || next.equals(result.cursor)) {
@@ -415,8 +415,8 @@ public final class MarketEdgeActivity extends Activity {
         dayScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout days = ui.row();
         dayScroll.addView(days);
-        int chosen = preferences.getInt("scan.days", 14);
-        for (int d : new int[]{1, 3, 7, 14, 30}) {
+        int chosen = Math.min(7, preferences.getInt("scan.days", 7));
+        for (int d : new int[]{1, 3, 7}) {
             days.addView(ui.chip(d == 1 ? "1 day" : d + " days", d == chosen, () -> {
                 preferences.edit().putInt("scan.days", d).apply();
                 scanOptions(target);
@@ -712,7 +712,7 @@ public final class MarketEdgeActivity extends Activity {
         JSONArray markets = event.optJSONArray("markets");
         for (int i = 0; markets != null && i < markets.length(); i++) {
             JSONObject market = markets.optJSONObject(i);
-            if (market != null && Scanner.tradable(market)) list.add(market);
+            if (market != null && Scanner.viewable(market)) list.add(market);
         }
         return list;
     }
@@ -839,6 +839,11 @@ public final class MarketEdgeActivity extends Activity {
 
     private void saveResearch(JSONObject market, ClaudeResearch.Result result) {
         String ticker = market.optString("ticker");
+        background.submit(() -> {
+            try (ForecastHistory h = new ForecastHistory(this)) {
+                h.append(market, "AI " + result.model, result.probabilityYes, "research");
+            } catch (android.database.SQLException ignored) { /* preserve cached research */ }
+        });
         aiCache.put(ticker, result);
         try {
             preferences.edit().putString("ai." + ticker, result.toJson().toString())
@@ -879,6 +884,10 @@ public final class MarketEdgeActivity extends Activity {
 
     private void renderMarket(LinearLayout holder, JSONObject market, JSONObject event, JSONObject book) {
         holder.removeAllViews();
+        if (!Scanner.viewable(market) || (event != null && Scanner.crypto(event))) {
+            holder.addView(ui.text("This market isn't trading right now, or it's crypto (excluded).", 14, Ui.MUTED));
+            return;
+        }
         String ticker = market.optString("ticker");
         String eventTitle = event != null ? event.optString("title") : "";
         if (!eventTitle.isEmpty() && !eventTitle.equals(market.optString("title"))) {
@@ -887,7 +896,7 @@ public final class MarketEdgeActivity extends Activity {
         String question = Scanner.label(market);
         if (question.equals(eventTitle) || question.isEmpty()) question = market.optString("title");
         holder.addView(ui.headline(question, 28), ui.fillWithGap(4));
-        holder.addView(ui.text(Scanner.until(Scanner.closes(market)) + (Scanner.tradable(market) ? "" : " · not trading"),
+        holder.addView(ui.text(Scanner.until(Scanner.closes(market)) + (Scanner.viewable(market) ? "" : " · not trading"),
                 14, Ui.MUTED), ui.fillWithGap(14));
 
         double marketChance = chance(market);
@@ -1027,7 +1036,7 @@ public final class MarketEdgeActivity extends Activity {
         if (side != null) top.addView(ui.strong(side, 14, 0xFF9FB0FF));
         card.addView(top, ui.fillWithGap(6));
         card.addView(ui.text(detail, 15, 0xFFD6D9E0), ui.fill());
-        if (estimate == null && Scanner.tradable(market)) {
+        if (estimate == null && Scanner.viewable(market)) {
             boolean hasKey = vault.has(Vault.ANTHROPIC);
             TextView ask = ui.primaryButton(hasKey ? (research == null ? "Ask AI to research (≈10–30¢)" : "Research again")
                     : "Add an Anthropic key to use AI", Ui.ACCENT, () -> {});
@@ -1165,10 +1174,15 @@ public final class MarketEdgeActivity extends Activity {
         if (book == null) {
             target.addView(ui.text("Order book not loaded, so this uses the best listed price only.", 12.5f, Ui.MUTED), ui.fillWithGap(8));
         }
+        long loadedAt = System.currentTimeMillis();
         target.addView(ui.outlineButton("Paper buy (fake money)", Ui.ACCENT, Ui.ACCENT_SOFT, () -> {
             int qty;
             try { qty = Integer.parseInt(quantity.getText().toString()); } catch (NumberFormatException e) { qty = 0; }
-            KalshiClient.Quote quote = KalshiClient.estimate(offers(market, book, side[0]), qty);
+            if (book == null || !Scanner.viewable(market) || System.currentTimeMillis()-loadedAt > 120000) {
+                toast("Refresh this market for a live book first.");
+                return;
+            }
+            KalshiClient.Quote quote = KalshiClient.estimate(KalshiClient.offers(book, side[0]), qty);
             if (quote == null) {
                 toast("Pick a size the order book can fill first.");
                 return;
@@ -1267,7 +1281,9 @@ public final class MarketEdgeActivity extends Activity {
         scanning = true;
         scanStatus = "Starting…";
         Scanner.Settings settings = new Scanner.Settings();
-        settings.maxDays = preferences.getInt("scan.days", 14);
+        settings.feed = preferences.getString("weekly.feed", "");
+        settings.budget = PaperRunner.stake(this);
+        settings.maxDays = Math.min(7, preferences.getInt("scan.days", 7));
         settings.includeWeather = preferences.getBoolean("scan.weather", true);
         settings.skip = Scanner.skipSet(preferences.getString("scan.skip", "Crypto"));
         activeScan = settings;
@@ -1278,6 +1294,7 @@ public final class MarketEdgeActivity extends Activity {
                     scanStatus = message;
                     if (scanListener != null) scanListener.run();
                 }));
+                ForecastHistory.scan(this, result);
                 PaperRunner.saveWeatherBias(preferences);
                 main.post(() -> {
                     weather.putAll(result.weather);
@@ -1295,7 +1312,7 @@ public final class MarketEdgeActivity extends Activity {
                     if (logged > 0) toast(logged + " new picks added to the paper scoreboard");
                     events.clear();
                     events.addAll(result.events);
-                    closingLoadedDays = preferences.getInt("scan.days", 14);
+                    closingLoadedDays = Math.min(7, preferences.getInt("scan.days", 7));
                     eventsCursor = "";
                     eventsLoaded = true;
                     scanning = false;
@@ -1322,7 +1339,7 @@ public final class MarketEdgeActivity extends Activity {
             JSONArray markets = event.optJSONArray("markets");
             for (int i = 0; markets != null && i < markets.length(); i++) {
                 JSONObject market = markets.optJSONObject(i);
-                if (market == null) continue;
+                if (!Scanner.tradable(market)) continue;
                 String ticker = market.optString("ticker");
                 if (!preferences.contains("ai." + ticker) && !aiCache.containsKey(ticker)) continue;
                 ClaudeResearch.Result research = research(ticker);
@@ -1335,7 +1352,7 @@ public final class MarketEdgeActivity extends Activity {
     private void showEdges() {
         LinearLayout content = page(Ui.BG);
         content.addView(ui.headline("Edges", 34), ui.fillWithGap(4));
-        content.addView(ui.text("Ways to make money across every open Kalshi market, best first.", 15, Ui.MUTED), ui.fillWithGap(14));
+        content.addView(ui.text("Non-crypto markets closing within seven days, best first.", 15, Ui.MUTED), ui.fillWithGap(14));
         LinearLayout status = ui.column();
         content.addView(status, ui.fill());
         HorizontalScrollView chipScroll = new HorizontalScrollView(this);
@@ -1448,7 +1465,7 @@ public final class MarketEdgeActivity extends Activity {
 
     private View edgeCard(Scanner.Opportunity o, boolean compactCard) {
         LinearLayout card = ui.clickableCard(() -> {
-            if (o.market != null) open(() -> showMarket(o.market, o.event));
+            if (o.market != null && Scanner.viewable(o.market)) open(() -> showMarket(o.market, o.event));
             else if (o.event != null) open(() -> showEvent(o.event));
         });
         LinearLayout top = ui.row();
@@ -1811,12 +1828,12 @@ public final class MarketEdgeActivity extends Activity {
             content.addView(slot, ui.fillWithGap(12));
             JSONObject market = knownMarket(ticker);
             if (market != null) {
-                slot.addView(aiResultCard(market, r));
+                if (Scanner.viewable(market)) slot.addView(aiResultCard(market, r));
             } else {
                 slot.addView(loadingRow("Loading " + ticker + "…"));
                 request(() -> client.market(ticker), loaded -> {
                     slot.removeAllViews();
-                    slot.addView(aiResultCard(loaded, r));
+                    if (Scanner.viewable(loaded)) slot.addView(aiResultCard(loaded, r));
                 }, error -> {
                     slot.removeAllViews();
                     LinearLayout card = ui.card();
@@ -1887,7 +1904,7 @@ public final class MarketEdgeActivity extends Activity {
         Runnable[] check = {null};
         head.addView(ui.roundIcon("ic_refresh", "Check results now", () -> check[0].run()));
         content.addView(head, ui.fillWithGap(4));
-        content.addView(ui.text("Every pick the scanner makes gets a fake " + money(PaperRunner.stake(this))
+        content.addView(ui.text("Scanner and AI picks use a simulated budget of " + money(PaperRunner.stake(this))
                 + " bet. When Kalshi settles it, it's graded here. This is how we find out if the edges are real "
                 + "before any real money goes in.", 15, Ui.MUTED), ui.fillWithGap(14));
         content.addView(board, ui.fill());
@@ -1928,11 +1945,16 @@ public final class MarketEdgeActivity extends Activity {
                 : "Results checked " + (lastCheck == 0 ? "never" : ago(lastCheck))
                 + " · picks logged " + (lastScanAt == 0 ? "never" : ago(lastScanAt));
         board.addView(ui.text(status, 13, Ui.MUTED), ui.fillWithGap(10));
+        TextView accuracy = ui.text("Loading accuracy…", 14, Ui.INK);
+        board.addView(accuracy, ui.fillWithGap(12));
+        request(() -> {
+            try (ForecastHistory h = new ForecastHistory(this)) { return h.summary(); }
+        }, accuracy::setText, error -> accuracy.setText("Forecast history unavailable."));
 
         LinearLayout hero = ui.card();
         if (bets.isEmpty()) {
             hero.addView(ui.headline("No paper bets yet", 22), ui.fillWithGap(6));
-            hero.addView(ui.text("Run a scan on Edges. Every pick gets logged here automatically, and the app keeps "
+            hero.addView(ui.text("Run a scan on Edges. Verified scanner picks and AI picks get logged here automatically. The app keeps "
                     + "scanning and grading about once an hour in the background, even when it's closed.", 15, Ui.MUTED),
                     ui.fillWithGap(12));
             hero.addView(ui.primaryButton("Scan now", Ui.ACCENT, () -> {
@@ -2227,7 +2249,7 @@ public final class MarketEdgeActivity extends Activity {
 
     private void renderWatchCard(LinearLayout slot, JSONObject market) {
         slot.removeAllViews();
-        if (market == null) return;
+        if (!Scanner.viewable(market)) return;
         LinearLayout card = ui.clickableCard(() -> open(() -> showMarket(market, null)));
         card.addView(ui.text(Scanner.until(Scanner.closes(market)), 13, Ui.MUTED), ui.fillWithGap(4));
         card.addView(ui.headline(market.optString("title"), 18), ui.fillWithGap(8));
@@ -2288,8 +2310,8 @@ public final class MarketEdgeActivity extends Activity {
         Runnable[] drawDays = {null};
         drawDays[0] = () -> {
             dayChips.removeAllViews();
-            int chosen = preferences.getInt("scan.days", 14);
-            for (int days : new int[]{1, 3, 7, 14, 30}) {
+            int chosen = Math.min(7, preferences.getInt("scan.days", 7));
+            for (int days : new int[]{1, 3, 7}) {
                 dayChips.addView(ui.chip(days + " days", days == chosen, () -> {
                     preferences.edit().putInt("scan.days", days).apply();
                     drawDays[0].run();
@@ -2334,7 +2356,7 @@ public final class MarketEdgeActivity extends Activity {
         LinearLayout paper = ui.card();
         paper.addView(ui.headline("Paper trading", 20), ui.fillWithGap(4));
         paper.addView(ui.text("Logs every scanner pick as a fake bet and grades it when it settles. "
-                + "Runs about once an hour in the background. Uses Kalshi only, never your AI key.", 14, Ui.MUTED), ui.fillWithGap(8));
+                + "Runs about once an hour in the background. Uses market and configured data feeds, never your AI key.", 14, Ui.MUTED), ui.fillWithGap(8));
         Switch paperSwitch = new Switch(this);
         paperSwitch.setText("Log picks and grade them in the background");
         paperSwitch.setTextSize(15);
@@ -2350,8 +2372,8 @@ public final class MarketEdgeActivity extends Activity {
         Runnable[] drawStake = {null};
         drawStake[0] = () -> {
             stakeChips.removeAllViews();
-            float chosen = preferences.getFloat("paper.stake", 10f);
-            for (int dollars : new int[]{5, 10, 25, 100}) {
+            float chosen = preferences.getFloat("paper.stake", 20f);
+            for (int dollars : new int[]{5, 10, 20, 25, 100}) {
                 stakeChips.addView(ui.chip("$" + dollars, Math.abs(chosen - dollars) < 0.01, () -> {
                     preferences.edit().putFloat("paper.stake", dollars).apply();
                     drawStake[0].run();
@@ -2362,6 +2384,26 @@ public final class MarketEdgeActivity extends Activity {
         paper.addView(stakeChips, ui.fill());
         content.addView(paper, ui.fillWithGap(14));
 
+        LinearLayout feed = ui.card();
+        feed.addView(ui.headline("Weekly forecasts", 20));
+        feed.addView(ui.text("Optional private HTTPS server for additional models. Leave blank for local scans. No API keys are sent.", 14, Ui.MUTED));
+        EditText address = new EditText(this);
+        address.setSingleLine(true);
+        address.setHint("https://your-private-host");
+        address.setText(preferences.getString("weekly.feed", ""));
+        feed.addView(address, ui.fill());
+        feed.addView(ui.outlineButton("Save forecast server", Ui.ACCENT, Ui.ACCENT_SOFT, () -> {
+            String value = address.getText().toString().trim().replaceAll("/+$", "");
+            Uri uri = Uri.parse(value);
+            if (!value.isEmpty() && (!"https".equals(uri.getScheme()) || uri.getHost() == null ||
+                    uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null)) {
+                toast("Use a private HTTPS address without credentials.");
+                return;
+            }
+            preferences.edit().putString("weekly.feed", value).apply();
+            toast("Forecast settings saved");
+        }), ui.fill());
+        content.addView(feed, ui.fillWithGap(14));
         LinearLayout cashCard = ui.card();
         cashCard.addView(ui.headline("Planning cash", 20), ui.fillWithGap(4));
         cashCard.addView(ui.text("Used by the trade planner to size bets.", 14, Ui.MUTED), ui.fillWithGap(8));

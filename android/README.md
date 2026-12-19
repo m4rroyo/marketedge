@@ -1,6 +1,10 @@
 # MarketEdge for Android
 
-MarketEdge 1.0 is a native Android 8+ app. It talks straight to Kalshi's public API from your phone, so it needs no server, no Codex and no Kalshi account. It only reads prices: you place trades in the Kalshi app.
+MarketEdge 1.0 is a native Android 8+ app. It talks directly to Kalshi from your phone, so it needs no server, no Codex and no Kalshi account. It only reads prices: you place trades in the Kalshi app.
+
+## Weekly scanner
+
+The automatic scanner only picks markets within 168 hours of trading close. Explore, market pages, the watchlist and AI research still show markets of any length. Crypto is excluded. Gas and weather run locally with their existing data sources. The optional private HTTPS feed in Settings imports passing signals from [the backend](../WEEKLY_FORECASTS.md). Local checks reprice each imported pick. The app never sends keys to this feed. Device-local Brier scores on the Scoreboard include untraded native scan forecasts. The server evaluates its own forecasts separately.
 
 ## Get the app
 
@@ -17,10 +21,10 @@ The workflow keeps one signing key in the Actions cache so updates install over 
 
 - **Explore**: search, category tabs, and event cards with each outcome's chance as a percent.
 - **Event** and **market** pages: market chance vs our model, a plain-English verdict, a trade planner that walks the order book with estimated fees, the official data behind econ markets, and the settlement rules.
-- **Edges** (the scanner): reads every open event and ranks:
+- **Edges** (the scanner): samples open events within scan limits and ranks:
   - **Free money**: buying every NO (or every YES) in a mutually exclusive event for less than it must pay out.
   - **Model edges**: the GFS ensemble weather model for daily-high markets in seven cities.
-  - **AI picks**: Claude researches a market on the web and gives its own odds.
+  - **AI picks**: Claude researches a market on the web and gives its own odds. AI picks are paper-bet too, so the Scoreboard can compare AI vs no-AI.
   - **Likely wins**: 85–98.5¢ favorites that settle within your chosen window, ranked by return per day.
   - **Movers**: 10+ point moves in a day on real volume.
 - **Watchlist** and **Settings**.
@@ -50,7 +54,7 @@ The logic checks in `android/test/LogicTest.java` run on a plain JDK with the `o
 
 ## Limits
 
-- Fees use Kalshi's general taker formula (7% × price × (1 − price)), estimated on a 100-contract order. Some series differ.
+- Fees use Kalshi's general taker formula (7% × price × (1 − price)), estimated on 100 contracts for preliminary screening and recalculated per fill level for verified model picks. Some series differ.
 - "Free money" assumes you can fill every leg at the listed price. Check depth before buying.
 - The weather model learns each city's recent forecast misses from Kalshi settlements, but only from days the app forecast the day before, so it needs about a week of scans before it adjusts anything. The AI can be wrong. Treat everything as a lead.
 - The scoreboard won't call anything an edge until 10 bets of that kind have settled, and even then a win rate inside normal luck reads "No clear edge yet".

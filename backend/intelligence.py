@@ -14,6 +14,7 @@ import httpx
 from pydantic import BaseModel, Field, HttpUrl
 
 from .credentials import API_KEYS, source_key
+from .scope import allowed
 from .markets import Kalshi, now, parse_time
 
 log = logging.getLogger("marketedge")
@@ -117,12 +118,12 @@ class IndependentData(Kalshi):
                 raise MissingSourceKey(API_KEYS[self.key])
             if self.key == "fred":
                 payload, stamp = await self.get("/fred/series/observations", {"series_id": parameters["series_id"],
-                    "file_type": "json", "api_key": key, "sort_order": "desc", "limit": 12}, ttl=3600)
+                    "file_type": "json", "api_key": key, "sort_order": "desc", "limit": parameters.get("limit", 12)}, ttl=3600)
                 return payload["observations"], stamp
             fuel = EIA_FUELS[parameters["fuel"]]
             payload, stamp = await self.get("/v2/petroleum/pri/gnd/data/", {"api_key": key, "frequency": "weekly",
                 "data[0]": "value", "facets[series][]": fuel, "sort[0][column]": "period",
-                "sort[0][direction]": "desc", "length": 12}, ttl=3600)
+                "sort[0][direction]": "desc", "length": parameters.get("limit", 12)}, ttl=3600)
             return payload["response"]["data"], stamp
         path = PUBLISHED_TABLES[self.key]
         html, stamp = await self.get(path, ttl=3600, expected=str)
@@ -250,7 +251,7 @@ async def update_weather(rows):
     return forecasts
 
 
-DEFAULTS = {"min_probability": .60, "min_edge": .10, "preferred_days": 7, "max_spread": .10,
+DEFAULTS = {"min_probability": .60, "budget": 20, "min_edge": .05, "preferred_days": 7, "max_spread": .05,
             "min_liquidity": 0, "notifications": False, "scan_seconds": 60}
 
 
@@ -266,36 +267,87 @@ def economics(levels, probability=None, fee_rate=Decimal("0.07")):
             "expected_value": qty * probability - float(cost) if probability is not None else None}
 
 
-def signal(row, settings, evidence):
+def fill(book, side, quantity):
+    remaining = quantity
+    levels = []
+    for bid, size in book["bids"]["no" if side == "yes" else "yes"]:
+        count = min(remaining, int(size))
+        if count:
+            levels.append((float(1 - Decimal(str(bid))), count))
+            remaining -= count
+        if not remaining:
+            return levels
+    raise ValueError("Insufficient visible depth for this quantity")
+
+
+def price_position(book, side, budget, probability):
+    """Require enough depth to exhaust the budget within one additional visible contract."""
+    levels = book["bids"]["no" if side == "yes" else "yes"]
+    if not levels:
+        return None
+    depth = sum(int(size) for _, size in levels)
+    lo, hi = 0, min(depth, 10000)
+    best = None
+    while lo < hi:
+        qty = (lo + hi + 1) // 2
+        metrics = economics(fill(book, side, qty), probability)
+        if metrics["cost"] <= budget:
+            lo, best = qty, metrics
+        else:
+            hi = qty - 1
+    if not best:
+        return None
+    if lo == depth and economics(fill(book, side, lo) + [(1-levels[-1][0], 1)], probability)["cost"] <= budget:
+        return None
+    return best
+
+
+def signal(row, settings, evidence, book=None):
     bid, ask = row["yes_bid"], row["yes_ask"]
     mid = (bid + ask) / 2 if bid is not None and ask is not None and 0 < bid <= ask < 1 else None
-    end = parse_time(row["expected_expiration_time"]) or parse_time(row["expiration_time"])
-    preferred = bool(end and timedelta(0) <= end - now() <= timedelta(days=settings["preferred_days"]))
-    close = parse_time(row["close_time"])
-    result = {"action": "PASS", "market_probability": mid, "forecast": evidence, "preferred": preferred,
+    at = now()
+    ok = allowed(row, settings["preferred_days"], at)
+    result = {"action": "PASS", "market_probability": mid, "forecast": evidence, "preferred": ok,
               "reason": "Independent probability unavailable for this contract.", "candidates": []}
+    if not ok:
+        return result | {"reason": "Outside the active weekly market universe."}
     if not evidence:
         return result
-    if not close or close <= now() or row["status"] not in ("active", "open") or row["market_type"] != "binary":
-        return result | {"reason": "Contract is closed or does not support binary screening."}
-    result["reason"] = "No side meets the configured probability, pricing and liquidity thresholds."
+    if not row["rules_primary"].strip() or not evidence.get("interval"):
+        return result | {"reason": "Settlement rules or uncertainty unavailable."}
+    for stamp in (row.get("observed_at"), (book or {}).get("observed_at")):
+        ts = parse_time(stamp)
+        if not ts or not 0 <= (at-ts).total_seconds() <= min(120, 2*settings["scan_seconds"]):
+            return result | {"reason": "Missing or stale market quote or order book."}
+    lower, upper = evidence["interval"]
+    p_yes = evidence["probability"]
+    if not 0 <= lower <= p_yes <= upper <= 1:
+        return result | {"reason": "Invalid probability interval."}
+    result["reason"] = "Insufficient depth or no uncertainty-adjusted edge at the configured budget."
     for side in ("yes", "no"):
-        bid, ask = row[side + "_bid"], row[side + "_ask"]
-        p_yes = evidence["probability"]
-        p = p_yes if side == "yes" else 1-p_yes
-        if bid is None or ask is None or not 0 < bid <= ask < 1:
+        bids = book["bids"][side]
+        offers = book["bids"]["no" if side == "yes" else "yes"]
+        if not bids or not offers:
             continue
-        metrics = economics([(ask, 1)], p)
-        edge = p - ask
-        spread = ask - bid
-        candidate = metrics | {"side": side, "ask": ask, "probability": p, "edge": edge, "spread": spread}
-        result["candidates"].append(candidate)
+        bid, ask = bids[0][0], round(1-offers[0][0], 8)
+        if not 0 < bid <= ask < 1:
+            continue
+        p, floor = (p_yes, lower) if side == "yes" else (1-p_yes, 1-upper)
+        metrics = price_position(book, side, settings.get("budget", 20), p)
+        if metrics:
+            result["candidates"].append(metrics | {"side": side, "ask": ask, "probability": p,
+                "edge": p-metrics["break_even"], "conservative_edge": floor-metrics["break_even"],
+                "spread": ask-bid})
+    if evidence.get("sample_size", 0) < evidence.get("minimum_samples", 100):
+        return result | {"reason": "Research only. Too few comparable outcomes."}
+    if evidence.get("paused"):
+        return result | {"reason": "Research only. Recent event-level performance trails the market."}
     eligible = [c for c in result["candidates"] if c["probability"] >= settings["min_probability"]
-                and c["edge"] + 1e-12 >= settings["min_edge"] and c["expected_value"] > 0
+                and c["edge"] + 1e-12 >= settings["min_edge"] and c["conservative_edge"] > 1e-12
                 and c["spread"] <= settings["max_spread"] + 1e-12
                 and (row["liquidity"] or 0) >= settings["min_liquidity"]]
     if eligible:
-        best = max(eligible, key=lambda c: c["expected_value"])
+        best = max(eligible, key=lambda c: c["conservative_edge"])
         result.update(action="BUY" if best["side"] == "yes" else "SHORT", selected=best,
-                      reason="Meets the configured thresholds using the current ask and estimated fees.")
+                      reason="Positive lower-bound edge after walking visible depth and estimating fees.")
     return result

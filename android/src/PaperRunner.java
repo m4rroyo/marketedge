@@ -34,7 +34,7 @@ final class PaperRunner {
     }
 
     static double stake(Context context) {
-        return prefs(context).getFloat("paper.stake", 10f);
+        return prefs(context).getFloat("paper.stake", 20f);
     }
 
     /** The AI's saved YES chance for a market, if it was researched in the last 3 days. */
@@ -60,6 +60,12 @@ final class PaperRunner {
             long now = System.currentTimeMillis();
             int added = 0;
             for (Scanner.Opportunity o : picks) {
+                if (o.kind == Scanner.Kind.FREE_MONEY) {
+                    if (o.sets <= 0 || o.legs == null || o.legs.stream().anyMatch(m -> !Scanner.tradable(m))) continue;
+                } else if (o.kind == Scanner.Kind.AI) {
+                    // AI picks stay on the scoreboard so AI vs no-AI can be compared; priced at the listed ask.
+                    if (!Scanner.viewable(o.market)) continue;
+                } else if (!Scanner.current(o) || o.verifiedQuantity <= 0 || o.verifiedCost > stake) continue;
                 Double ai = o.market == null ? null : aiYes(prefs, o.market.optString("ticker"));
                 JSONObject bet = PaperBook.fromOpportunity(o, stake, ai, now);
                 if (bet == null || PaperBook.alreadyOpen(bets, bet)) continue;
@@ -88,13 +94,17 @@ final class PaperRunner {
 
     /** Looks up results for bets whose markets have closed. Network call: run off the main thread. */
     static int settle(Context context, KalshiClient client) {
-        List<String> tickers = PaperBook.pendingTickers(bets(context), Instant.now());
+        List<String> tickers = new ArrayList<>(PaperBook.pendingTickers(bets(context), Instant.now()));
+        try (ForecastHistory history = new ForecastHistory(context)) { history.pending(tickers); }
+        catch (android.database.SQLException ignored) { /* still grade paper trades */ }
         Map<String, JSONObject> markets = new HashMap<>();
         for (String ticker : tickers) {
             try { markets.put(ticker, client.market(ticker)); } catch (Exception ignored) { /* try next time */ }
         }
         prefs(context).edit().putLong("paper.lastCheck", System.currentTimeMillis()).apply();
         if (markets.isEmpty()) return 0;
+        try (ForecastHistory history = new ForecastHistory(context)) { history.grade(markets); }
+        catch (android.database.SQLException ignored) { /* retry next check */ }
         synchronized (LOCK) {
             SharedPreferences prefs = prefs(context);
             List<JSONObject> bets = PaperBook.read(prefs.getString(BETS, ""));
@@ -116,12 +126,15 @@ final class PaperRunner {
         if (System.currentTimeMillis() - last < 110 * 60_000L) return;
         try {
             Scanner.Settings settings = new Scanner.Settings();
-            settings.maxDays = prefs.getInt("scan.days", 14);
+            settings.maxDays = Math.min(7, prefs.getInt("scan.days", 7));
+            settings.budget = stake(context);
+            settings.feed = prefs.getString("weekly.feed", "");
             settings.includeWeather = prefs.getBoolean("scan.weather", true);
             settings.skip = Scanner.skipSet(prefs.getString("scan.skip", "Crypto"));
             loadGas(new Vault(prefs), settings);
             loadWeatherBias(prefs);
             Scanner.Result result = Scanner.scan(client, settings, message -> {});
+            ForecastHistory.scan(context, result);
             saveWeatherBias(prefs);
             List<Scanner.Opportunity> picks = new ArrayList<>(result.opportunities);
             for (JSONObject event : result.events) {
